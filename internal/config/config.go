@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/buildkite/go-crew-kit/envconfig"
+	"github.com/buildkite/go-crew-kit/s3url"
 	"github.com/buildkite/oci-accelerator/internal/hostport"
 )
 
@@ -41,7 +42,7 @@ type Config struct {
 	CADir                 string
 	Cache                 Cache
 	Peer                  Peer
-	ObjectStore           ObjectStore
+	ObjectStore           s3url.Location // An empty bucket disables S3.
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
 	ResponseHeaderTimeout time.Duration
@@ -76,14 +77,6 @@ type Peer struct {
 	HintRefreshTimeout      time.Duration
 	HintRefreshInterval     time.Duration
 	HintFullRefreshInterval time.Duration
-}
-
-// ObjectStore locates the S3 bucket that shares cache entries. An empty
-// Bucket disables it.
-type ObjectStore struct {
-	Bucket   string
-	Prefix   string
-	Endpoint string
 }
 
 type rawConfig struct {

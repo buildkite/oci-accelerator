@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buildkite/go-crew-kit/s3url"
 	"github.com/buildkite/oci-accelerator/internal/hostport"
 	"github.com/buildkite/oci-accelerator/internal/peering"
 )
@@ -42,9 +43,14 @@ func validate(raw rawConfig) (Config, error) {
 		return Config{}, err
 	}
 
-	objectStore, err := parseObjectStore(raw.ObjectStoreURL)
-	if err != nil {
-		return Config{}, err
+	var objectStore s3url.Location
+	if raw.ObjectStoreURL != "" {
+		// Reserve space for /sha256/<64 hex> in S3's 1024-byte key limit.
+		const maxObjectPrefixBytes = 1024 - len("/sha256/") - 64
+		objectStore, err = s3url.Parse(raw.ObjectStoreURL, maxObjectPrefixBytes)
+		if err != nil {
+			return Config{}, invalid(err.Error(), "S3_URL")
+		}
 	}
 
 	for _, limit := range []struct {

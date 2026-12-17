@@ -978,7 +978,11 @@ of AWS.
 #### Write the URL
 
 - Percent-encode a space, `%`, `?`, or `#` in the prefix, such as `%20` for a
-  space. The prefix can't end with a slash or contain empty segments.
+  space. After decoding, don't use empty segments, `.` or `..`. Stores and
+  proxies may interpret them as a different path. Names like `.cache` work.
+- Use an ASCII hostname without a trailing dot, a full IPv4 address or a
+  bracketed IPv6 address. Avoid shorthand like `10.1`. The proxy rejects
+  hostnames ending in a decimal or `0x` hexadecimal label.
 - Write the endpoint as a host and optional port only. Don't add `https://`, a
   path, or credentials. The proxy always reaches a custom endpoint over HTTPS
   and addresses objects as `https://host/bucket/key`.

@@ -6,7 +6,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.51.0
 	github.com/aws/aws-sdk-go-v2/config v1.34.1
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.1
-	github.com/buildkite/go-crew-kit v0.3.0
+	github.com/buildkite/go-crew-kit v0.4.0
 )
 
 require (

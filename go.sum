@@ -34,5 +34,5 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.57.1 h1:izfHOEOecFsV+0HkLATGP7ulI2r/
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.1/go.mod h1:llGMAyca+59rgRYZymX1/AS0u0J+QvESJCNzdj8fRnA=
 github.com/aws/smithy-go v1.31.0 h1:3UFIb1khhlIxojO6NfH6E8OpPISTXNKYv2aYAGxOW6A=
 github.com/aws/smithy-go v1.31.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
-github.com/buildkite/go-crew-kit v0.3.0 h1:IAbcikmOsHXFUcqiW2teWhRbNC2Rd8AxVBUjtVPfsKA=
-github.com/buildkite/go-crew-kit v0.3.0/go.mod h1:w3RYABeKNst7pUyV5m0hX+0jMhoB/eGRIfP5qjKFRsA=
+github.com/buildkite/go-crew-kit v0.4.0 h1:wy7KiFdX7+9vGI3QZ0jihsKy9AU35qVuBMfEJHXdpXQ=
+github.com/buildkite/go-crew-kit v0.4.0/go.mod h1:w3RYABeKNst7pUyV5m0hX+0jMhoB/eGRIfP5qjKFRsA=
