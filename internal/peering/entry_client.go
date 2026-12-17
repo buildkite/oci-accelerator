@@ -3,11 +3,8 @@ package peering
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"hash"
 	"io"
 	"net/http"
 	"strconv"
@@ -80,68 +77,11 @@ func FetchEntry(ctx context.Context, client *http.Client, destination, expectedN
 	}
 
 	accepted = true
-	return &entryBody{response: response, ctx: ctx, remaining: meta.Size, digest: meta.Digest, sum: sha256.New()}, nil
-}
-
-// entryBody never reports successful EOF until framing and digest are verified.
-// It owns the HTTP body, while the caller owns Close, including on read errors.
-type entryBody struct {
-	response  *http.Response
-	ctx       context.Context
-	remaining int64
-	digest    string
-	sum       hash.Hash
-	err       error
-}
-
-func (b *entryBody) Read(p []byte) (int, error) {
-	if b.err != nil {
-		return 0, b.err
-	}
-	if err := b.ctx.Err(); err != nil {
-		b.err = err
-		return 0, err
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-
-	if int64(len(p)) > b.remaining {
-		p = p[:int(b.remaining)]
-	}
-	n, err := b.response.Body.Read(p)
-	_, _ = b.sum.Write(p[:n])
-	b.remaining -= int64(n)
-	if err == io.EOF && b.remaining != 0 {
-		err = io.ErrUnexpectedEOF
-	}
-	if err == nil && b.remaining == 0 {
-		// A real Content-Length body returns EOF here. The probe also catches
-		// extra bytes from custom transports rather than silently truncating.
-		var extra [1]byte
-		var count int
-		count, err = b.response.Body.Read(extra[:])
-		if count != 0 {
-			err = errEntryFetch
+	// HTTP/2 can add undeclared trailers once the body ends, after the checks above.
+	return cache.VerifyBody(ctx, response.Body, meta, func() error {
+		if len(response.Trailer) != 0 {
+			return errEntryFetch
 		}
-	}
-
-	if err == io.EOF {
-		if len(b.response.Trailer) != 0 || "sha256:"+hex.EncodeToString(b.sum.Sum(nil)) != b.digest {
-			err = errEntryFetch
-		}
-	}
-	if b.ctx.Err() != nil {
-		err = b.ctx.Err()
-	}
-	b.err = err
-
-	// Do not complete the advertised body on a failed final read. Streaming
-	// callers may write n bytes before checking err, hiding the failure.
-	if b.remaining == 0 && err != nil && err != io.EOF {
-		return 0, err
-	}
-	return n, err
+		return nil
+	}), nil
 }
-
-func (b *entryBody) Close() error { return b.response.Body.Close() }

@@ -273,36 +273,43 @@ func TestFetchEntryRejectsInvalidInputsBeforeSending(t *testing.T) {
 	}
 }
 
+// The verifier's byte-level cases live with cache.VerifyBody. These cases
+// cover what FetchEntry adds: its metadata and its trailer check.
 func TestFetchEntryVerifiesStreamingBytes(t *testing.T) {
 	for _, tc := range []struct {
 		name, payload string
-		wantErr       bool
+		lateTrailer   bool
+		wantErr       error
 	}{
-		{"valid", "body", false}, {"corrupt", "Body", true}, {"truncated", "bod", true}, {"extra", "body!", true}, {"empty", "", false},
+		{name: "valid", payload: "body"},
+		{name: "corrupt", payload: "Body", wantErr: cache.ErrBodyVerification},
+		{name: "trailer after body", payload: "body", lateTrailer: true, wantErr: errEntryFetch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := entryTestMeta([]byte("body"))
-			if tc.name == "empty" {
-				meta = entryTestMeta(nil)
-			}
+			response := &http.Response{StatusCode: 200, Header: http.Header{}, ContentLength: meta.Size}
 			source := &entryTrackedBody{Reader: strings.NewReader(tc.payload)}
-			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				h := http.Header{}
-				h.Set(entryNodeHeader, testIDA)
-				h.Set("Content-Type", "application/octet-stream")
-				h.Set("Content-Length", strconv.FormatInt(meta.Size, 10))
-				return &http.Response{StatusCode: 200, Header: h, ContentLength: meta.Size, Body: source}, nil
-			})}
+			if tc.lateTrailer {
+				// HTTP/2 can deliver undeclared trailers once the body ends.
+				source.atEOF = func() { response.Trailer = http.Header{"X-Late": {"1"}} }
+			}
+			response.Body = source
+			response.Header.Set(entryNodeHeader, testIDA)
+			response.Header.Set("Content-Type", "application/octet-stream")
+			response.Header.Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return response, nil })}
+
 			body, err := FetchEntry(context.Background(), client, "peer.test:443", testIDA, meta)
 			if err != nil {
 				t.Fatal(err)
 			}
 			got, err := io.ReadAll(body)
-			if (err != nil) != tc.wantErr || !tc.wantErr && string(got) != tc.payload {
-				t.Fatalf("body = %q, error = %v", got, err)
-			}
-			if tc.name == "truncated" && !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Errorf("truncation = %v", err)
+			if tc.wantErr == nil {
+				if err != nil || string(got) != tc.payload {
+					t.Fatalf("body = %q, error = %v", got, err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
 			}
 			if err := body.Close(); err != nil || !source.closed {
 				t.Fatal("HTTP body not closed")
@@ -537,7 +544,16 @@ func entryTestJSON(t *testing.T, meta cache.Metadata) []byte {
 
 type entryTrackedBody struct {
 	io.Reader
+	atEOF  func()
 	closed bool
+}
+
+func (b *entryTrackedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF && b.atEOF != nil {
+		b.atEOF()
+	}
+	return n, err
 }
 
 func (b *entryTrackedBody) Close() error { b.closed = true; return nil }
