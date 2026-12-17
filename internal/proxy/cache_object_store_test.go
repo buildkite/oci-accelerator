@@ -2,18 +2,22 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/buildkite/oci-accelerator/internal/cache"
+	"github.com/buildkite/oci-accelerator/internal/objectstore"
 )
 
 func TestObjectStoreFillRequiresOriginApprovalAndThenServesLocally(t *testing.T) {
@@ -247,4 +251,85 @@ func (s *remoteBodyStub) fetch(ctx context.Context, meta cache.Metadata) (io.Rea
 		return nil, s.err
 	}
 	return cache.VerifyBody(ctx, io.NopCloser(strings.NewReader(s.content)), meta, nil), nil
+}
+
+func TestCommittedFillsQueueUploadsUnlessFromObjectStore(t *testing.T) {
+	const content = "bytes worth sharing"
+	for _, tc := range []struct {
+		name        string
+		source      string // origin, peer, or s3
+		limit       int64
+		rangeHeader string
+		wantUploads int
+	}{
+		{name: "origin fill", source: "origin", limit: 1 << 20, wantUploads: 1},
+		{name: "peer fill", source: "peer", limit: 1 << 20, wantUploads: 1},
+		{name: "detached range fill", source: "origin", limit: 1 << 20, rangeHeader: "bytes=1-3", wantUploads: 1},
+		{name: "s3 fill", source: "s3", limit: 1 << 20},
+		// Without a verified local entry there is nothing to upload.
+		{name: "uncached delivery", source: "origin", limit: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				blobHeaders(w, content)
+				io.WriteString(w, content)
+			}))
+			defer origin.Close()
+			p, client := cacheFixture(t, origin, tc.limit, nil)
+			switch tc.source {
+			case "peer":
+				p.SetPeerFetcher((&remoteBodyStub{content: content}).fetch)
+			case "s3":
+				p.SetObjectStoreFetcher((&remoteBodyStub{content: content}).fetch)
+			}
+			var mu sync.Mutex
+			var uploads []cache.Metadata
+			p.SetObjectStoreUploader(func(meta cache.Metadata) {
+				mu.Lock()
+				uploads = append(uploads, meta)
+				mu.Unlock()
+			}, nil)
+
+			if tc.rangeHeader != "" {
+				requestRange(t, client, origin.URL+blobURL(content), "range", tc.rangeHeader)
+				waitForFills(t, p, 0)
+			} else {
+				getBlob(t, client, origin.URL+blobURL(content), "Bearer allowed")
+			}
+			awaitNoActiveRequests(t, p)
+			shutdown(t, p)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(uploads) != tc.wantUploads {
+				t.Fatalf("uploads = %+v, want %d", uploads, tc.wantUploads)
+			}
+			if tc.wantUploads == 1 && (uploads[0].Digest != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content))) || uploads[0].Size != int64(len(content))) {
+				t.Fatalf("upload = %+v", uploads[0])
+			}
+		})
+	}
+}
+
+func TestMetricsReportObjectStoreUploads(t *testing.T) {
+	origin := httptest.NewTLSServer(http.NotFoundHandler())
+	defer origin.Close()
+	p, _ := cacheFixture(t, origin, 1<<20, nil)
+	p.SetObjectStoreUploader(func(cache.Metadata) {}, func() objectstore.UploadStats {
+		return objectstore.UploadStats{Outcomes: map[string]uint64{"uploaded": 3, "dropped": 1}, Bytes: 42, Queued: 2}
+	})
+
+	w := httptest.NewRecorder()
+	p.MetricsHandler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, want := range []string{
+		`oci_accelerator_s3_uploads_total{outcome="uploaded"} 3`,
+		`oci_accelerator_s3_uploads_total{outcome="dropped"} 1`,
+		`oci_accelerator_s3_uploads_total{outcome="canceled"} 0`,
+		"oci_accelerator_s3_upload_bytes_total 42",
+		"oci_accelerator_s3_upload_queue 2",
+	} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("metrics lack %q", want)
+		}
+	}
 }

@@ -30,8 +30,8 @@ Use it to:
   it using its standard proxy setting, once you trust the proxy's root CA.
 - **Optional peer sharing.** Instances can share cached content with each other
   over mutually authenticated TLS, without sharing credentials.
-- **Optional S3 sharing.** Instances can read cached content from a shared S3
-  bucket after upstream approval.
+- **Optional S3 sharing.** Instances can share cached content through an S3
+  bucket, still with upstream approval for every delivery.
 - **Single binary.** It is one Go executable with no runtime dependencies.
 
 See [how it works](docs/how-it-works.md) for the request flow, authorization,
@@ -283,9 +283,10 @@ set it up and secure it.
 
 ## Object storage
 
-Instances can also read cached content from a shared S3 bucket when no peer has
-it, instead of downloading it from the upstream registry. The bucket outlives
-any one instance. As with peers, the instance gets the upstream registry's
+Instances can also share cached content through an S3 bucket. Each instance
+uploads what it caches, and reads from the bucket when no peer has the content,
+instead of downloading it from the upstream registry. The bucket outlives any
+one instance. As with peers, the instance gets the upstream registry's
 approval first.
 
 Object storage is disabled by default. See

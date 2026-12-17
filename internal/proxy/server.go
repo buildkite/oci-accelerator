@@ -17,6 +17,7 @@ import (
 	"github.com/buildkite/oci-accelerator/internal/cache"
 	"github.com/buildkite/oci-accelerator/internal/config"
 	"github.com/buildkite/oci-accelerator/internal/hostport"
+	"github.com/buildkite/oci-accelerator/internal/objectstore"
 )
 
 const maxHeaderBytes = 64 << 10
@@ -32,6 +33,8 @@ type Proxy struct {
 	cache         *cache.Store                                                 // object store owned by New's caller (nil disables caching)
 	fetchPeer     func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source, configured before serving
 	fetchObject   func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source tried after peers, configured before serving
+	uploadObject  func(cache.Metadata)                                         // optional non-blocking upload of committed fills, configured before serving
+	uploadStats   func() objectstore.UploadStats                               // upload counters reported with metrics
 	authorization *authorizationCache                                          // bounded, process-local approvals shared across connections
 	mutable       *mutableCache                                                // bounded, process-local mutable responses
 	destinations  map[string]struct{}                                          // registries plus redirect allowlist, exempt from the public-IP dial check
@@ -141,6 +144,14 @@ func (p *Proxy) SetPeerFetcher(fetch func(context.Context, cache.Metadata) (io.R
 // object with cache.ErrMiss.
 func (p *Proxy) SetObjectStoreFetcher(fetch func(context.Context, cache.Metadata) (io.ReadCloser, error)) {
 	p.fetchObject = fetch
+}
+
+// SetObjectStoreUploader installs the S3 uploader. Configure it before serving
+// requests. upload must not block. It receives every committed fill whose body
+// didn't come from S3, and stats supplies the upload metrics.
+func (p *Proxy) SetObjectStoreUploader(upload func(cache.Metadata), stats func() objectstore.UploadStats) {
+	p.uploadObject = upload
+	p.uploadStats = stats
 }
 
 // Serve accepts CONNECT requests and public CA downloads from listener until

@@ -677,6 +677,7 @@ covers the 15-second default either way.
 | Known peers and node ID | Kept in `OCI_ACCELERATOR_PEER_STATE_DIR` when peering is enabled |
 | Peer key hints | Memory only, fetched again from every known peer at startup |
 | Peer reachability | Re-checked, not persisted |
+| Queued S3 uploads | Dropped and not retried ([uploading to S3](how-it-works.md#uploading-to-s3)) |
 
 ## CA management
 
@@ -940,10 +941,11 @@ peering silently unavailable.
 
 ## Object storage
 
-Object storage lets instances read cached content from a shared S3 bucket on a
-miss, after upstream approval and after peers. It works with or without
-peering. See [how it works](how-it-works.md#object-storage) for the request
-flow and why objects are safe to share.
+Object storage lets instances share cached content through an S3 bucket. Each
+instance uploads what it caches, and reads from the bucket on a miss after
+upstream approval and after peers. It works with or without peering. See [how it
+works](how-it-works.md#object-storage) for the request flow and why objects are
+safe to share.
 
 ### Set up S3
 
@@ -972,11 +974,13 @@ To disable S3, clear the bucket and the other S3 settings.
 
 ### Grant bucket access
 
-Give the proxy's role read access to objects under the prefix, and permission
-to list the bucket. Without `s3:ListBucket`, S3 answers `403` instead of `404`
-for missing objects, so every miss counts as `unavailable` in
-`oci_accelerator_s3_fetches_total`. See AWS's
-[GetObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+Give the proxy's role read and write access to objects under the prefix, and
+permission to list the bucket. Uploads check for an existing object with
+`s3:GetObject` before writing with `s3:PutObject`. Without `s3:ListBucket`, S3
+answers `403` instead of `404` for missing objects, so every miss counts as
+`unavailable` in `oci_accelerator_s3_fetches_total` and every upload fails. See
+AWS's [GetObject
+permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
 Listing covers every key in the bucket, so use a bucket dedicated to the cache.
 
 ```json
@@ -985,7 +989,7 @@ Listing covers every key in the bucket, so use a bucket dedicated to the cache.
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": "s3:GetObject",
+      "Action": ["s3:GetObject", "s3:PutObject"],
       "Resource": "arn:aws:s3:::ci-image-cache/oci-accelerator/*"
     },
     {
@@ -999,7 +1003,8 @@ Listing covers every key in the bucket, so use a bucket dedicated to the cache.
 
 ### Expire old objects
 
-The proxy never deletes objects. Add an S3 lifecycle rule that expires objects
+The proxy never deletes objects and never starts multipart uploads, so there are
+no incomplete uploads to clean up. Add an S3 lifecycle rule that expires objects
 under the prefix after a number of days that suits your storage budget. S3
 expires objects by age, not by last use, so a popular layer must be stored again
 after it expires.
@@ -1113,6 +1118,8 @@ rejected. You can configure private registries explicitly.
 | Mutable captures and retained response memory | 32 MiB accounted, not process RSS |
 | Mutable response body and retained headers | 1 MiB body, 64 KiB headers |
 | Mutable concurrent captures and indexed entries | 16 captures, 1,024 entries |
+| S3 response headers | 2 seconds |
+| S3 uploads | 4 at once, 256 queued, objects up to 5 GiB |
 | Root CA validity | 10 years |
 | Leaf certificate validity | At most 24 hours |
 | Intercepted protocols | TLS 1.2 or newer, HTTP/1.1 |
@@ -1176,6 +1183,8 @@ responses affect an existing grant.
 | Revoked access, a moved tag, or a deleted image still appears briefly | A live [grant](#authorization-grants) or [mutable response](#mutable-response-cache) is still in use. Wait for expiry, or turn off reuse ([authorization of cached content](#authorization-of-cached-content), [stale mutable metadata](#stale-mutable-metadata)) |
 | The first pull from cache after a restart is slow | Each body is rehashed on first use. This is expected, and later hits skip the rehash |
 | Startup fails with `S3 startup failed` | No AWS region resolved, or the AWS configuration couldn't load, for example because `AWS_PROFILE` names a missing profile. Set `AWS_REGION` and check the AWS config files ([set up S3](#set-up-s3)) |
+| `oci_accelerator_s3_uploads_total{outcome="failed"}` keeps rising | The role lacks `s3:PutObject` or `s3:ListBucket`, the bucket name is wrong, or the bucket is slow or unreachable ([grant bucket access](#grant-bucket-access)) |
+| `oci_accelerator_s3_uploads_total{outcome="dropped"}` keeps rising | Pulls cache content faster than four uploads can store it. Dropped entries aren't retried ([uploading to S3](how-it-works.md#uploading-to-s3)) |
 | `oci_accelerator_s3_fetches_total{outcome="unavailable"}` keeps rising | The bucket is unreachable, the bucket name is wrong, or the role lacks `s3:GetObject` or `s3:ListBucket` ([grant bucket access](#grant-bucket-access)) |
 | Peers don't form a fleet, or peer warnings appear in logs | Usually an unreachable advertised address, NAT, or a node ID collision. Check `OCI_ACCELERATOR_PEER_ADVERTISE` and [limits and state](#limits-and-state), including its log message table |
 | `.ca-init-*` directories in the CA parent | A crash or SIGKILL interrupted CA initialization. [Clean up staging directories](#clean-up-staging-directories) |
@@ -1189,8 +1198,9 @@ responses affect an existing grant.
   eviction, or prefetch. After a peer stream is accepted, a failure can't
   switch to origin, so the client must retry.
 - After an S3 stream is accepted, a failure can't switch to origin either.
-- Instances read from S3 but don't upload to it, so something else must put
-  objects in the bucket.
+- Objects over 5 GiB aren't uploaded to S3.
+- Uploads aren't retried, and entries cached before S3 was enabled aren't
+  uploaded. Either reaches the bucket only when an instance fills it again.
 - No Kubernetes manifests are provided.
 - See the [testing guide](testing.md#current-limitations) for what the tests
   don't cover.

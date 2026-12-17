@@ -85,6 +85,12 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		return resp, false, nil
 	}
 
+	// Share each committed fill through the bucket, unless it came from there.
+	var committed func()
+	if body, ok := resp.Body.(*countedBody); t.uploadObject != nil && ok && body.source != objectStoreSource {
+		committed = func() { t.uploadObject(meta) }
+	}
+
 	if fetch, _ := req.Context().Value(rangeFetchKey{}).(*rangeFetch); fetch != nil {
 		// Detach the fetch from client cancellation, but abort the fill if the client or fetch already went away.
 		if !fetch.stopClient() || fetch.client.Err() != nil || fetch.ctx.Err() != nil {
@@ -100,7 +106,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		// race or double count a fill that outlives the response handler.
 		background := &requestStats{fill: "none"}
 		resp.Body.(*countedBody).stats = background
-		body := &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: background}
+		body := &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: background, committed: committed}
 		stats.fill = "background"
 
 		// Hand the body to the background pump, returning its client-facing pipe as the response body.
@@ -110,7 +116,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 	}
 
 	// Mirror the upstream stream into the fill as the client reads it.
-	resp.Body = &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: stats}
+	resp.Body = &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: stats, committed: committed}
 	return resp, false, nil
 }
 

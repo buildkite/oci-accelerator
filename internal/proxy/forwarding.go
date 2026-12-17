@@ -36,6 +36,7 @@ func (p *Proxy) interceptHandler(target hostport.HostPort) http.Handler {
 			startRangeFetch: p.startRangeFetch,
 			fetchPeer:       p.fetchPeer,
 			fetchObject:     p.fetchObject,
+			uploadObject:    p.uploadObject,
 		},
 
 		// Retarget onto the upstream and strip proxy-revealing / hop-by-hop headers.

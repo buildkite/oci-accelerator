@@ -124,6 +124,9 @@ the cache percentage from 100 combines origin, peer, and S3 delivery.
 | --- | --- | --- |
 | `s3_fetches_total{outcome}` | counter | S3 lookups when no peer served the object, by `hit`, `miss`, or `unavailable`. `miss` is a missing object. `unavailable` covers errors, including `403`, and the [header time limit](settings.md#timeout-behavior). A client that disconnects first records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
 | `s3_body_bytes_total` | counter | Response body bytes read from S3. For a detached range fill, it updates when the fill finishes |
+| `s3_uploads_total{outcome}` | counter | Upload decisions, by `uploaded`, `exists` (already in the bucket), `oversized` (over 5 GiB), `dropped` (queue full or proxy stopping), `evicted` (gone from disk before upload), `failed`, or `canceled` (stopped by shutdown) |
+| `s3_upload_bytes_total` | counter | Object bytes stored by completed PUTs, excluding retries |
+| `s3_upload_queue` | gauge | Uploads waiting for a worker |
 
 ## Runtime
 

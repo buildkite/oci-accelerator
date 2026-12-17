@@ -81,6 +81,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen fu
 
 	p := proxy.New(cfg, signer, logger, store)
 
+	// Install S3 before the metrics server starts reading upload stats.
+	if objects != nil {
+		p.SetObjectStoreFetcher(objects.Fetch)
+
+		// Deferred after the cache, so uploads stop before the cache closes.
+		uploads := startUploads(objects, store)
+		defer uploads.Close()
+		p.SetObjectStoreUploader(uploads.Enqueue, uploads.Stats)
+	}
+
 	metricsDone, stopMetrics, err := startMetrics(cfg, p, listen)
 	if err != nil {
 		return err
@@ -98,10 +108,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen fu
 		defer func() { runErr = errors.Join(runErr, service.close()) }()
 		p.SetPeerFetcher(service.fetch)
 		peeringDone = service.done
-	}
-
-	if objects != nil {
-		p.SetObjectStoreFetcher(objects.Fetch)
 	}
 
 	logger.Info("proxy ready", "version", ociaccelerator.Version(), "listen", listener.Addr().String(), "ca_certificate", signer.CertificatePath(), "ca_sha256", signer.Fingerprint())

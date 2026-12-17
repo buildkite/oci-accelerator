@@ -1,4 +1,4 @@
-// Package objectstore reads verified cache entries from an S3-compatible
+// Package objectstore shares verified cache entries through an S3-compatible
 // bucket. Objects are named by digest alone, so callers must obtain upstream
 // approval for the exact request before reading one.
 package objectstore
@@ -39,7 +39,7 @@ type Config struct {
 	FillTimeout time.Duration // Bounds each whole transfer.
 }
 
-// Store reads digest-named objects from one bucket.
+// Store reads and writes digest-named objects in one bucket.
 type Store struct {
 	client        *s3.Client
 	bucket        string

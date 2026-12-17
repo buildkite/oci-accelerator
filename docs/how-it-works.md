@@ -638,8 +638,9 @@ requesting instance remains responsible for upstream authorization.
 
 ## Object storage
 
-Instances can also read cached content from a shared S3 bucket. The bucket
-outlives any one instance, so a new host with an empty disk and no useful peers
+Instances can also share cached content through an S3 bucket. Each instance
+uploads what it caches and reads what others uploaded. The bucket outlives any
+one instance, so a new host with an empty disk and no useful peers
 can still avoid downloading content from origin. See
 [object storage](deployment.md#object-storage) to set it up.
 
@@ -680,6 +681,33 @@ filled under that repository skip the upstream request. An S3 object belongs to
 no repository, so a grant alone could otherwise fetch a digest that exists only
 in a repository the token can't read. A request with a live grant and a local
 miss goes upstream first.
+
+### Uploading to S3
+
+When a fill from origin or a peer commits to disk, the accelerator queues an
+upload of that entry. Fills that came from S3, and deliveries that weren't
+cached, aren't uploaded. A background worker then:
+
+1. Reopens the committed entry. If it was evicted in the meantime, the upload
+   is skipped.
+2. Asks S3 whether the object exists, within the
+   [header time limit](settings.md#timeout-behavior). Any answer other than
+   found or missing counts as a failure, and nothing is written.
+3. Stores the entry's verified bytes with a single PUT if the object is
+   missing. `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` bounds the PUT.
+
+Objects over 5 GiB aren't uploaded, because a single PUT can't store them. At
+most four uploads run at once, and up to 256 wait in a queue. A full queue
+drops new uploads rather than delaying pulls. When the proxy stops, queued
+uploads are dropped and running ones are canceled. A PUT that doesn't finish
+leaves no object.
+
+Uploads aren't retried. An entry whose upload is dropped, fails, or is canceled
+stays cached locally, so it reaches the bucket only when this or another
+instance fills it again.
+
+Two instances can upload the same object at the same moment. Both write the
+same verified bytes, so the second PUT only wastes bandwidth.
 
 ### What the bucket can and can't do
 

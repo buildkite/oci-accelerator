@@ -30,6 +30,7 @@ type registryTransport struct {
 	startRangeFetch func(context.Context) (*rangeFetch, error) // registers a range fetch bounded by fill timeout and shutdown
 	fetchPeer       func(context.Context, cache.Metadata) (io.ReadCloser, error)
 	fetchObject     func(context.Context, cache.Metadata) (io.ReadCloser, error)
+	uploadObject    func(cache.Metadata)
 }
 
 func (t registryTransport) RoundTrip(req *http.Request) (*http.Response, error) {

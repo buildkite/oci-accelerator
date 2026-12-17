@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/buildkite/oci-accelerator/internal/cache"
+	"github.com/buildkite/oci-accelerator/internal/objectstore"
 )
 
 type metrics struct {
@@ -146,6 +147,17 @@ func (p *Proxy) writeMetrics(w http.ResponseWriter, _ *http.Request) {
 	writeScalar("store_fill_failure_total", "counter", cs.FillFailure)
 	writeScalar("store_fill_abort_total", "counter", cs.FillAbort)
 	writeScalar("store_fill_expiry_total", "counter", cs.FillExpiry)
+
+	// Emit S3 upload counters when an uploader is installed.
+	if p.uploadStats != nil {
+		uploads := p.uploadStats()
+		b.WriteString("# TYPE oci_accelerator_s3_uploads_total counter\n")
+		for _, outcome := range objectstore.UploadOutcomes {
+			fmt.Fprintf(&b, "oci_accelerator_s3_uploads_total{outcome=%q} %d\n", outcome, uploads.Outcomes[outcome])
+		}
+		writeScalar("s3_upload_bytes_total", "counter", uploads.Bytes)
+		writeScalar("s3_upload_queue", "gauge", uploads.Queued)
+	}
 
 	// Emit process-level runtime gauges.
 	writeScalar("heap_alloc_bytes", "gauge", heapAlloc)

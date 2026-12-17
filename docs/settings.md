@@ -101,14 +101,14 @@ AWS configuration, such as `AWS_REGION` ([set up S3](deployment.md#set-up-s3)).
 
 ## Timeout behavior
 
-- `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` is a total deadline that doesn't reset
-  on progress. It bounds blob range requests from before the first upstream
-  GET, including their background fills, and peer and S3 downloads, including
-  headers and body. It applies whether or not the body is cached. A serving
+- `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` is a total deadline that doesn't reset on
+  progress. It bounds blob range requests from before the first upstream GET,
+  including their background fills, peer and S3 downloads, including headers and
+  body, and S3 uploads. It applies whether or not the body is cached. A serving
   peer applies its own fill timeout to its side of the transfer.
-- S3 response headers have a fixed two-second limit, after which the request
-  falls back to the approved origin stream.
-- All other transfers, including cached deliveries and uploads, have only
+- S3 response headers have a fixed two-second limit. A read then falls back to
+  the approved origin stream, and an upload's existence check counts as failed.
+- All other transfers, including cached deliveries and Docker pushes, have only
   idle-I/O deadlines (`OCI_ACCELERATOR_IDLE_TIMEOUT`), with no total time
   limit.
 - Filesystem calls can't be interrupted, so a stalled disk can delay fill

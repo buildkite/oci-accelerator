@@ -40,9 +40,10 @@ func (b *countedBody) Read(p []byte) (int, error) {
 // Cache failures must never replace the upstream stream's bytes or errors.
 type fillingBody struct {
 	io.ReadCloser
-	fill  *cache.Fill
-	ctx   context.Context
-	stats *requestStats
+	fill      *cache.Fill
+	ctx       context.Context
+	stats     *requestStats
+	committed func() // optional, called once the fill is published.
 }
 
 // Read mirrors the upstream stream into the cache fill, never altering the bytes
@@ -73,6 +74,8 @@ func (b *fillingBody) Read(p []byte) (int, error) {
 			b.stats.fill = "stored"
 			if b.fill.Commit() != nil {
 				b.stats.fill = "failed"
+			} else if b.committed != nil {
+				b.committed()
 			}
 			b.fill = nil
 		} else {
