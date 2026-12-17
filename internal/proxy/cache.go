@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
@@ -16,7 +15,8 @@ import (
 // 3. an error if cancelled while waiting.
 func (t registryTransport) resolveResponse(req *http.Request, resp *http.Response, permitted, mayWait bool, stats *requestStats) (response *http.Response, retry bool, err error) {
 	// Meter every upstream byte read, whatever the outcome below.
-	resp.Body = &countedBody{ReadCloser: resp.Body, stats: stats}
+	stream := &countedBody{ReadCloser: resp.Body, stats: stats}
+	resp.Body = stream
 
 	// Bypass when caching is off or this response isn't permitted to be cached.
 	if t.cache == nil || !permitted {
@@ -77,17 +77,19 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 	// Remote sources change only the body, never origin approval or headers.
 	// Admit the fill first so concurrent requests can coalesce while remote
 	// headers arrive. Even an object that cannot be stored can use remote bytes.
-	if body := t.remoteBody(req.Context(), meta, stats); body != nil {
-		resp.Body.Close()
-		resp.Body = body
+	if remote := t.remoteBody(req.Context(), meta, stats); remote != nil {
+		stream.Close()
+		stream = remote
+		resp.Body = stream
 	}
+
 	if fill == nil {
 		return resp, false, nil
 	}
 
 	// Share each committed fill through the bucket, unless it came from there.
 	var committed func()
-	if body, ok := resp.Body.(*countedBody); t.uploadObjectStore != nil && ok && body.source != objectStoreSource {
+	if t.uploadObjectStore != nil && stream.source != objectStoreSource {
 		committed = func() { t.uploadObjectStore(meta) }
 	}
 
@@ -105,8 +107,8 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		// Only the pump owns these mutable counters. Request metrics must not
 		// race or double count a fill that outlives the response handler.
 		background := &requestStats{fill: "none"}
-		resp.Body.(*countedBody).stats = background
-		body := &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: background, committed: committed}
+		stream.stats = background
+		body := &fillingBody{ReadCloser: stream, fill: fill, ctx: req.Context(), stats: background, committed: committed}
 		stats.fill = "background"
 
 		// Hand the body to the background pump, returning its client-facing pipe as the response body.
@@ -116,7 +118,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 	}
 
 	// Mirror the upstream stream into the fill as the client reads it.
-	resp.Body = &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: stats, committed: committed}
+	resp.Body = &fillingBody{ReadCloser: stream, fill: fill, ctx: req.Context(), stats: stats, committed: committed}
 	return resp, false, nil
 }
 
@@ -176,7 +178,9 @@ func (t registryTransport) waitForFill(ctx context.Context, resp *http.Response,
 // this request. It returns the first accepted body, or nil when the approved
 // origin body should be used. Neither source runs on the grant path, because
 // the object store names objects by digest alone.
-func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, stats *requestStats) io.ReadCloser {
+func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, stats *requestStats) *countedBody {
+	ctx = remoteFetchContext{ctx}
+
 	if t.fetchPeer != nil {
 		if body, err := t.fetchPeer(ctx, meta); err == nil {
 			stats.peer = "hit"
@@ -184,6 +188,7 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 		}
 		stats.peer = "unavailable"
 	}
+
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -204,3 +209,9 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 	}
 	return nil
 }
+
+// Keep cancellation and deadlines, but hide the reverse proxy's HTTP trace.
+// Otherwise it forwards informational responses from peers and S3 to clients.
+type remoteFetchContext struct{ context.Context }
+
+func (remoteFetchContext) Value(any) any { return nil }

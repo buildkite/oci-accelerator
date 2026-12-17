@@ -252,6 +252,7 @@ func (m *metrics) finish(s *requestStats, outcome string, status int, d time.Dur
 	m.requests[outcome]++
 	m.statuses[statusClass(status)]++
 	m.cache[s.cache]++
+
 	// Detached range fills report their outcome when their pump finishes.
 	if s.fill != "none" && s.fill != "background" {
 		m.fills[s.fill]++
@@ -271,10 +272,12 @@ func (m *metrics) finish(s *requestStats, outcome string, status int, d time.Dur
 	if s.s3 != "" {
 		m.s3[s.s3]++
 	}
+
 	m.upstreamBytes += uint64(s.upstreamBytes)
 	m.peerBytes += uint64(s.peerBytes)
 	m.s3Bytes += uint64(s.s3Bytes)
 	m.downstreamBytes += uint64(downstream)
+
 	// Scope by request shape and status, not storage admission, so uncached
 	// origin responses still count. Grant hits record "hit".
 	if s.immutable && status == http.StatusOK {
@@ -291,6 +294,7 @@ func (m *metrics) finish(s *requestStats, outcome string, status int, d time.Dur
 			m.servedEntries[source]++
 		}
 	}
+
 	i := 0
 	for i < len(requestDurationBounds) && d > requestDurationBounds[i] {
 		i++

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,16 +226,85 @@ func TestObjectStoreRangeFillCountsObjectStoreBytes(t *testing.T) {
 	}
 }
 
+func TestRemoteBodyForwardsOnlyRegistryEarlyHints(t *testing.T) {
+	const content = "remote layer"
+	server := func(source, body string) *httptest.Server {
+		s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Source", source)
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Del("X-Source")
+			blobHeaders(w, body)
+			io.WriteString(w, body)
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+
+	origin := server("registry", "origin layer")
+	remote := server("remote", content)
+	fetch := func(ctx context.Context, _ cache.Metadata) (io.ReadCloser, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, remote.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := remote.Client().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		return resp.Body, nil
+	}
+
+	for _, source := range []string{"peer", "s3"} {
+		t.Run(source, func(t *testing.T) {
+			p, client := cacheFixture(t, origin, 1<<20, nil)
+			if source == "peer" {
+				p.SetPeerFetcher(fetch)
+			} else {
+				p.SetObjectStoreFetcher(fetch)
+			}
+
+			var hints []string
+			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+				Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+					hints = append(hints, fmt.Sprintf("%d %s", code, h.Get("X-Source")))
+					return nil
+				},
+			})
+			resp, got, err := waitRequest(t, client, origin.URL+blobURL(content), "Bearer allowed", "", ctx)
+			if err != nil || resp.StatusCode != http.StatusOK || string(got) != content {
+				t.Fatalf("response = %v %q, error %v", resp, got, err)
+			}
+			if len(hints) != 1 || hints[0] != "103 registry" {
+				t.Fatalf("informational responses = %q, want only 103 registry", hints)
+			}
+		})
+	}
+}
+
 func TestRemoteBodyDoesNotBlameObjectStoreForCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	stats := &requestStats{}
-	tr := registryTransport{fetchObjectStore: func(ctx context.Context, _ cache.Metadata) (io.ReadCloser, error) {
-		return nil, ctx.Err()
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+
+	calls := 0
+	tr := registryTransport{fetchObjectStore: func(fetch context.Context, _ cache.Metadata) (io.ReadCloser, error) {
+		calls++
+		if got, ok := fetch.Deadline(); !ok || !got.Equal(deadline) {
+			t.Errorf("fetch deadline = %v, want %v", got, deadline)
+		}
+		cancel()
+		if fetch.Err() != context.Canceled {
+			t.Error("fetch did not inherit cancellation")
+		}
+		return nil, fetch.Err()
 	}}
 
-	if body := tr.remoteBody(ctx, cache.Metadata{}, stats); body != nil || stats.s3 != "" {
-		t.Fatalf("canceled fetch = %v, outcome %q", body, stats.s3)
+	// Cancel during the first lookup, then try again after cancellation.
+	for range 2 {
+		stats := &requestStats{}
+		if body := tr.remoteBody(ctx, cache.Metadata{}, stats); body != nil || stats.s3 != "" || calls != 1 {
+			t.Fatalf("canceled fetch = %v, outcome %q, calls %d", body, stats.s3, calls)
+		}
 	}
 }
 
