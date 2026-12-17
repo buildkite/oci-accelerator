@@ -39,15 +39,13 @@ The container [image](deployment.md#image) overrides some of these defaults.
 
 ## Object storage
 
-These settings locate the bucket. Credentials and region come from the standard
-AWS configuration, such as `AWS_REGION` ([set up S3](deployment.md#set-up-s3)).
+This setting locates the bucket. Credentials and region come from the standard
+AWS configuration, such as `AWS_REGION`. See
+[set up S3](deployment.md#set-up-s3) for examples.
 
 | Environment variable | Default | Notes |
 | --- | --- | --- |
-| `OCI_ACCELERATOR_S3_BUCKET` | Disabled | S3 bucket name. Setting it enables object storage |
-| `OCI_ACCELERATOR_S3_PREFIX` | Empty | Object name prefix, without leading or trailing slashes or empty segments. At most 952 bytes |
-| `OCI_ACCELERATOR_S3_ENDPOINT` | Empty | `https://` URL of an S3-compatible store, with no path. Empty uses AWS |
-| `OCI_ACCELERATOR_S3_PATH_STYLE` | `false` | Address objects as `https://host/bucket/key` |
+| `OCI_ACCELERATOR_S3_URL` | Disabled | `s3://bucket[/prefix][?endpoint=host[:port]]`. Setting it enables object storage. The prefix is percent-decoded, valid UTF-8 without control characters, at most 952 bytes, with no trailing slash or empty segments. The endpoint is a host and optional port, reached over HTTPS with path-style addressing. Without an endpoint, the proxy uses AWS |
 
 ## Metrics
 

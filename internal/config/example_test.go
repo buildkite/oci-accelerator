@@ -15,8 +15,8 @@ func TestEnvironmentExampleContainsEverySetting(t *testing.T) {
 	names := exampleSettingNames(t, path)
 	raw := defaults()
 	settings := environmentSettings(&raw)
-	if len(settings) != 35 {
-		t.Fatalf("environment settings = %d, want 35", len(settings))
+	if len(settings) != 32 {
+		t.Fatalf("environment settings = %d, want 32", len(settings))
 	}
 
 	for _, setting := range settings {

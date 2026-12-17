@@ -204,8 +204,8 @@ func TestOpenRequiresARegion(t *testing.T) {
 	}
 }
 
-// Endpoints from the AWS environment would bypass the HTTPS check on
-// OCI_ACCELERATOR_S3_ENDPOINT, so only the configured endpoint applies.
+// Endpoints from the AWS environment would bypass the HTTPS check on the
+// OCI_ACCELERATOR_S3_URL endpoint, so only the configured endpoint applies.
 func TestOpenUsesOnlyTheConfiguredEndpoint(t *testing.T) {
 	isolateAWSConfig(t)
 	t.Setenv("AWS_REGION", "us-west-2")

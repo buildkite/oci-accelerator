@@ -950,30 +950,69 @@ safe to share.
 ### Set up S3
 
 Create a private bucket with S3 Block Public Access and encryption at rest
-turned on. Then add these settings to your existing configuration:
+turned on. Then add the bucket's URL to your existing configuration:
 
 ```sh
-OCI_ACCELERATOR_S3_BUCKET=ci-image-cache
-OCI_ACCELERATOR_S3_PREFIX=oci-accelerator
+OCI_ACCELERATOR_S3_URL=s3://ci-image-cache/oci-accelerator
 ```
+
+The URL has the form `s3://bucket[/prefix][?endpoint=host[:port]]`. The host is
+the bucket name. The optional path is a prefix that keeps the cache's objects
+in one folder. The optional `endpoint` selects an S3-compatible store instead
+of AWS.
+
+| Use case | `OCI_ACCELERATOR_S3_URL` |
+| --- | --- |
+| AWS, whole bucket | `s3://ci-image-cache` |
+| AWS, under a prefix | `s3://ci-image-cache/oci-accelerator` |
+| AWS, shared bucket with a nested prefix | `s3://shared-artifacts/ci/oci-accelerator` |
+| AWS, bucket name with dots | `s3://ci.image.cache` |
+| AWS, prefix with a space | `s3://ci-image-cache/team%20a` |
+| MinIO on a custom port | `s3://ci-image-cache?endpoint=minio.internal.example:9000` |
+| Ceph Object Gateway, under a prefix | `s3://ci-image-cache/oci?endpoint=rgw.internal.example` |
+| Store addressed by IP | `s3://ci-image-cache?endpoint=10.0.4.20:9000` |
+| Store addressed by IPv6 | `s3://ci-image-cache?endpoint=[2001:db8::1]:9000` |
+| Cloudflare R2 | `s3://ci-image-cache?endpoint=<account-id>.r2.cloudflarestorage.com` |
+| Google Cloud Storage | `s3://ci-image-cache?endpoint=storage.googleapis.com` |
+
+#### Write the URL
+
+- Percent-encode a space, `%`, `?`, or `#` in the prefix, such as `%20` for a
+  space. The prefix can't end with a slash or contain empty segments.
+- Write the endpoint as a host and optional port only. Don't add `https://`, a
+  path, or credentials. The proxy always reaches a custom endpoint over HTTPS
+  and addresses objects as `https://host/bucket/key`.
+- `endpoint` is the only query parameter. Region and credentials come from the
+  AWS configuration below.
+- Quote a URL that contains `?` on a command line, such as
+  `docker run -e 'OCI_ACCELERATOR_S3_URL=s3://ci-image-cache?endpoint=minio.internal.example:9000'`,
+  because some shells expand `?` as a wildcard. Don't quote it in
+  `.env.container`, because Docker keeps the quotes.
+
+#### Configure AWS access
 
 - Credentials and region come only from the standard AWS configuration, such
   as `AWS_REGION` with an EC2 instance role, an ECS task role, EKS Pod Identity,
-  or IRSA. There are no proxy settings for credentials.
+  or IRSA. There are no proxy settings for credentials. For other stores, set
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to the store's keys.
 - Startup fails if no region resolves. The region isn't read from instance
   metadata, so set `AWS_REGION` on EC2 too. `--check` doesn't load AWS
-  configuration, so it can't catch this.
-- `AWS_ENDPOINT_URL` and endpoints in AWS config files are ignored. Use
-  `OCI_ACCELERATOR_S3_ENDPOINT` for an S3-compatible store, such as MinIO, and
-  set `OCI_ACCELERATOR_S3_PATH_STYLE=true` if it needs path-style addressing.
-- The endpoint must use HTTPS. For a store with a private CA, add the CA to the
-  proxy's system trust store, or point `SSL_CERT_FILE` at a bundle that
-  includes it. Verification can't be turned off.
+  configuration, so it can't catch this. Cloudflare documents `auto` as the
+  [R2 region](https://developers.cloudflare.com/r2/api/s3/api/#bucket-region).
+- `AWS_ENDPOINT_URL` and endpoints in AWS config files are ignored. Use the
+  URL's `endpoint` instead.
+- For a store with a private CA, add the CA to the proxy's system trust store,
+  or point `SSL_CERT_FILE` at a bundle that includes it. Verification can't be
+  turned off.
 - The proxy doesn't follow redirects from the store. A store that answers with
   a redirect counts as unavailable, so reads fall back to origin and uploads
   fail.
 
-To disable S3, clear the bucket and the other S3 settings.
+The proxy's tests use AWS S3's API behavior. Other stores implement a
+compatible subset of the API, but the proxy isn't tested against them. Google
+Cloud Storage needs [HMAC keys](https://docs.cloud.google.com/storage/docs/authentication/hmackeys).
+
+To disable S3, clear `OCI_ACCELERATOR_S3_URL`.
 
 ### Grant bucket access
 
@@ -1041,8 +1080,7 @@ string is an explicit value:
 - Empty `OCI_ACCELERATOR_PEER_ADVERTISE` and `OCI_ACCELERATOR_PEER_STATE_DIR`
   are valid only while peering is disabled. Empty `OCI_ACCELERATOR_PEER_SEEDS`
   is always valid.
-- Empty `OCI_ACCELERATOR_S3_BUCKET` disables object storage, and the S3 prefix
-  and endpoint must then also be empty, with path style `false`.
+- Empty `OCI_ACCELERATOR_S3_URL` disables object storage.
 - Any other empty value fails validation, including the required registries
   and paths.
 

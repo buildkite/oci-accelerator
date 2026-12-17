@@ -7,18 +7,37 @@ import (
 
 func TestObjectStoreConfiguration(t *testing.T) {
 	t.Chdir(t.TempDir())
-	values := map[string]string{
-		"REGISTRIES": "example.com", "CA_DIR": "ca", "CACHE_DIR": "cache",
-		"S3_BUCKET": "ci-image-cache", "S3_PREFIX": "team/oci", "S3_ENDPOINT": "https://minio.example:9000", "S3_PATH_STYLE": "true",
-	}
 
-	c, err := load("", environmentLookup(values))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := ObjectStore{Bucket: "ci-image-cache", Prefix: "team/oci", Endpoint: "https://minio.example:9000", PathStyle: true}
-	if c.ObjectStore != want {
-		t.Errorf("ObjectStore = %+v, want %+v", c.ObjectStore, want)
+	for _, tc := range []struct {
+		url  string
+		want ObjectStore
+	}{
+		{"", ObjectStore{}},
+		{"s3://ci.images", ObjectStore{Bucket: "ci.images"}},
+		{"s3://ci-image-cache/team/oci", ObjectStore{Bucket: "ci-image-cache", Prefix: "team/oci"}},
+		{"s3://images/team%20a/oci%3F", ObjectStore{Bucket: "images", Prefix: "team a/oci?"}},
+		{
+			"s3://ci-image-cache/team?endpoint=minio.example:9000",
+			ObjectStore{Bucket: "ci-image-cache", Prefix: "team", Endpoint: "https://minio.example:9000", PathStyle: true},
+		},
+		{
+			"s3://images?endpoint=minio.example:65535",
+			ObjectStore{Bucket: "images", Endpoint: "https://minio.example:65535", PathStyle: true},
+		},
+		{
+			"s3://images?endpoint=[2001:db8::1]:9000",
+			ObjectStore{Bucket: "images", Endpoint: "https://[2001:db8::1]:9000", PathStyle: true},
+		},
+		{"s3://images/" + strings.Repeat("a", 952), ObjectStore{Bucket: "images", Prefix: strings.Repeat("a", 952)}},
+	} {
+		values := map[string]string{"REGISTRIES": "example.com", "CA_DIR": "ca", "CACHE_DIR": "cache", "S3_URL": tc.url}
+		c, err := load("", environmentLookup(values))
+		if err != nil {
+			t.Fatalf("%q: %v", tc.url, err)
+		}
+		if c.ObjectStore != tc.want {
+			t.Errorf("%q: ObjectStore = %+v, want %+v", tc.url, c.ObjectStore, tc.want)
+		}
 	}
 }
 
@@ -26,60 +45,51 @@ func TestObjectStoreValidation(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	for _, tc := range []struct {
-		name     string
-		values   map[string]string
-		reason   string
-		settings []string
+		name, url, reason string
 	}{
-		{"prefix without bucket", map[string]string{"S3_PREFIX": "team"}, "must be unset when S3 is disabled", []string{"S3_PREFIX", "S3_BUCKET"}},
-		{"endpoint without bucket", map[string]string{"S3_ENDPOINT": "https://minio.example"}, "must be unset when S3 is disabled", []string{"S3_ENDPOINT", "S3_BUCKET"}},
-		{"path style without bucket", map[string]string{"S3_PATH_STYLE": "true"}, "must be unset when S3 is disabled", []string{"S3_PATH_STYLE", "S3_BUCKET"}},
-		{"short bucket", map[string]string{"S3_BUCKET": "ab"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"uppercase bucket", map[string]string{"S3_BUCKET": "Images"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"bucket edge", map[string]string{"S3_BUCKET": "images-"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"bucket slash", map[string]string{"S3_BUCKET": "images/team"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"bucket adjacent dots", map[string]string{"S3_BUCKET": "ci..images"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"bucket dot hyphen", map[string]string{"S3_BUCKET": "ci.-images"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"bucket IP address", map[string]string{"S3_BUCKET": "192.168.1.1"}, "must be a valid S3 bucket name", []string{"S3_BUCKET"}},
-		{"leading slash", map[string]string{"S3_BUCKET": "images", "S3_PREFIX": "/team"}, "must not start or end with a slash", []string{"S3_PREFIX"}},
-		{"trailing slash", map[string]string{"S3_BUCKET": "images", "S3_PREFIX": "team/"}, "must not start or end with a slash", []string{"S3_PREFIX"}},
-		{"empty segment", map[string]string{"S3_BUCKET": "images", "S3_PREFIX": "team//oci"}, "must not contain empty path segments", []string{"S3_PREFIX"}},
-		{"long prefix", map[string]string{"S3_BUCKET": "images", "S3_PREFIX": strings.Repeat("a", 953)}, "must be at most 952 bytes", []string{"S3_PREFIX"}},
-		{"http endpoint", map[string]string{"S3_BUCKET": "images", "S3_ENDPOINT": "http://minio.example"}, "must be an https:// URL", []string{"S3_ENDPOINT"}},
-		{"endpoint credentials", map[string]string{"S3_BUCKET": "images", "S3_ENDPOINT": "https://key:secret@minio.example"}, "must be an https:// URL", []string{"S3_ENDPOINT"}},
-		{"endpoint path", map[string]string{"S3_BUCKET": "images", "S3_ENDPOINT": "https://minio.example/images"}, "must be an https:// URL", []string{"S3_ENDPOINT"}},
-		{"endpoint trailing slash", map[string]string{"S3_BUCKET": "images", "S3_ENDPOINT": "https://minio.example/"}, "must be an https:// URL", []string{"S3_ENDPOINT"}},
-		{"endpoint empty port", map[string]string{"S3_BUCKET": "images", "S3_ENDPOINT": "https://minio.example:"}, "must be an https:// URL", []string{"S3_ENDPOINT"}},
-		{"endpoint without host", map[string]string{"S3_BUCKET": "images", "S3_ENDPOINT": "https://:443"}, "must be an https:// URL", []string{"S3_ENDPOINT"}},
+		{"https scheme", "https://images", "must be an s3://"},
+		{"bad escape", "s3://key:secret%zz@images", "must be an s3://"},
+		{"semicolon in query", "s3://images?endpoint=minio.example;secret=x", "must be an s3://"},
+		{"no slashes", "s3:images", "must be an s3://"},
+		{"credentials", "s3://key:secret@images", "must not contain credentials"},
+		{"fragment", "s3://images#secret", "must not contain credentials or a fragment"},
+		{"no bucket", "s3://", "bucket must be a valid S3 bucket name"},
+		{"no bucket with prefix", "s3:///team", "bucket must be a valid S3 bucket name"},
+		{"uppercase bucket", "s3://Images", "bucket must be a valid S3 bucket name"},
+		{"bucket edge", "s3://images-", "bucket must be a valid S3 bucket name"},
+		{"bucket adjacent dots", "s3://ci..images", "bucket must be a valid S3 bucket name"},
+		{"bucket dot hyphen", "s3://ci.-images", "bucket must be a valid S3 bucket name"},
+		{"bucket IP address", "s3://192.168.1.1", "bucket must be a valid S3 bucket name"},
+		{"bucket port", "s3://images:9000", "bucket must be a valid S3 bucket name"},
+		{"bare trailing slash", "s3://images/", "prefix must not start or end with a slash"},
+		{"prefix trailing slash", "s3://images/team/", "prefix must not start or end with a slash"},
+		{"prefix leading slash", "s3://images//team", "prefix must not start or end with a slash"},
+		{"empty segment", "s3://images/team//oci", "prefix must not contain empty path segments"},
+		{"encoded slash", "s3://images/team%2F", "prefix must not start or end with a slash"},
+		{"long prefix", "s3://images/" + strings.Repeat("a", 953), "prefix must be at most 952 bytes"},
+		{"control character", "s3://images/team%00a", "prefix must not contain control characters"},
+		{"invalid UTF-8", "s3://images/team%FF", "prefix must be valid UTF-8"},
+		{"unknown parameter", "s3://images?region=us-east-1", "endpoint must be the only query parameter"},
+		{"repeated endpoint", "s3://images?endpoint=a.example&endpoint=b.example", "endpoint must be the only query parameter"},
+		{"endpoint scheme", "s3://images?endpoint=https://minio.example", "endpoint must be a host and optional port"},
+		{"endpoint path", "s3://images?endpoint=minio.example/images", "endpoint must be a host and optional port"},
+		{"endpoint credentials", "s3://images?endpoint=key:secret@minio.example", "endpoint must be a host and optional port"},
+		{"endpoint empty port", "s3://images?endpoint=minio.example:", "endpoint must be a host and optional port"},
+		{"empty endpoint", "s3://images?endpoint=", "endpoint must be a host and optional port"},
+		{"endpoint without host", "s3://images?endpoint=:9000", "endpoint must be a host and optional port"},
+		{"endpoint port too large", "s3://images?endpoint=minio.example:65536", "endpoint must be a host and optional port"},
+		{"unbracketed IPv6 endpoint", "s3://images?endpoint=2001:db8::1", "endpoint must be a host and optional port"},
+		{"endpoint port zero", "s3://images?endpoint=minio.example:0", "endpoint must be a host and optional port"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			values := map[string]string{"REGISTRIES": "example.com", "CA_DIR": "ca", "CACHE_DIR": "cache"}
-			for name, value := range tc.values {
-				values[name] = value
-			}
-
+			values := map[string]string{"REGISTRIES": "example.com", "CA_DIR": "ca", "CACHE_DIR": "cache", "S3_URL": tc.url}
 			_, err := load("", environmentLookup(values))
-			assertInvalidSetting(t, err, tc.reason, tc.settings...)
+			assertInvalidSetting(t, err, tc.reason, "S3_URL")
+
+			// The URL can carry credentials, so errors never repeat it.
+			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "minio") {
+				t.Errorf("error repeats the URL: %v", err)
+			}
 		})
-	}
-
-	// Dotted bucket names, IPv6 endpoints, and ports are accepted.
-	for _, accepted := range []map[string]string{
-		{"S3_BUCKET": "ci.images"},
-		{"S3_BUCKET": "images", "S3_ENDPOINT": "https://[2001:db8::1]:9000"},
-	} {
-		values := map[string]string{"REGISTRIES": "example.com", "CA_DIR": "ca", "CACHE_DIR": "cache"}
-		for name, value := range accepted {
-			values[name] = value
-		}
-		if _, err := load("", environmentLookup(values)); err != nil {
-			t.Fatalf("%v = %v", accepted, err)
-		}
-	}
-
-	// The longest prefix that fits S3's key limit is accepted.
-	values := map[string]string{"REGISTRIES": "example.com", "CA_DIR": "ca", "CACHE_DIR": "cache", "S3_BUCKET": "images", "S3_PREFIX": strings.Repeat("a", 952)}
-	if _, err := load("", environmentLookup(values)); err != nil {
-		t.Fatalf("952-byte prefix = %v", err)
 	}
 }

@@ -96,7 +96,7 @@ type rawConfig struct {
 	CADir                 string
 	Cache                 Cache
 	Peer                  Peer
-	ObjectStore           ObjectStore
+	ObjectStoreURL        string
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
 	ResponseHeaderTimeout time.Duration

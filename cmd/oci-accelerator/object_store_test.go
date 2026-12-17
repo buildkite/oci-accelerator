@@ -23,7 +23,7 @@ func TestRunOpensConfiguredObjectStore(t *testing.T) {
 	writeEnv := func(listen string) {
 		t.Helper()
 		config := "OCI_ACCELERATOR_LISTEN=" + listen + "\nOCI_ACCELERATOR_REGISTRIES=example.com\nOCI_ACCELERATOR_CA_DIR=" + filepath.Join(root, "ca") +
-			"\nOCI_ACCELERATOR_CACHE_DIR=" + filepath.Join(root, "cache") + "\nOCI_ACCELERATOR_S3_BUCKET=ci-image-cache\n"
+			"\nOCI_ACCELERATOR_CACHE_DIR=" + filepath.Join(root, "cache") + "\nOCI_ACCELERATOR_S3_URL=s3://ci-image-cache\n"
 		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 			t.Fatal(err)
 		}

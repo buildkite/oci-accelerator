@@ -42,7 +42,8 @@ func validate(raw rawConfig) (Config, error) {
 		return Config{}, err
 	}
 
-	if err := validateObjectStore(raw.ObjectStore); err != nil {
+	objectStore, err := parseObjectStore(raw.ObjectStoreURL)
+	if err != nil {
 		return Config{}, err
 	}
 
@@ -147,7 +148,7 @@ func validate(raw rawConfig) (Config, error) {
 		CADir:                 caDir,
 		Cache:                 raw.Cache,
 		Peer:                  peerConfig,
-		ObjectStore:           raw.ObjectStore,
+		ObjectStore:           objectStore,
 		DialTimeout:           raw.DialTimeout,
 		TLSHandshakeTimeout:   raw.TLSHandshakeTimeout,
 		ResponseHeaderTimeout: raw.ResponseHeaderTimeout,
