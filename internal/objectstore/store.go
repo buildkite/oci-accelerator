@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -63,11 +65,12 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	return newStore(s3.NewFromConfig(awsConfig, clientOptions(cfg)), cfg), nil
 }
 
-// clientOptions applies the Store's addressing and checksum policy. Only
-// Config.Endpoint selects a custom endpoint. Endpoints from AWS_ENDPOINT_URL or
-// shared config are cleared, because they bypass the HTTPS check on the
-// setting. Checksums are sent and validated only when an operation requires
-// them, because some S3-compatible stores reject the SDK's default checksums.
+// clientOptions applies the Store's addressing, redirect, and checksum policy.
+// Only Config.Endpoint selects a custom endpoint. Endpoints from
+// AWS_ENDPOINT_URL or shared config are cleared, because they bypass the HTTPS
+// check on the setting. Redirects aren't followed, for the same reason.
+// Checksums are sent and validated only when an operation requires them,
+// because some S3-compatible stores reject the SDK's default checksums.
 func clientOptions(cfg Config) func(*s3.Options) {
 	return func(o *s3.Options) {
 		o.BaseEndpoint = nil
@@ -75,9 +78,25 @@ func clientOptions(cfg Config) func(*s3.Options) {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
 		o.UsePathStyle = cfg.PathStyle
+		o.HTTPClient = withoutRedirects(o.HTTPClient)
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	}
+}
+
+// withoutRedirects copies the SDK's HTTP client so it returns redirects
+// instead of following them. The SDK follows 307 and 308 redirects, even from
+// HTTPS to HTTP, and keeps signed headers when the host stays the same.
+func withoutRedirects(c aws.HTTPClient) aws.HTTPClient {
+	if buildable, ok := c.(*awshttp.BuildableClient); ok {
+		c = buildable.Freeze()
+	}
+
+	client := *c.(*http.Client)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &client
 }
 
 func newStore(client *s3.Client, cfg Config) *Store {

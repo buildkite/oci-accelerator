@@ -969,6 +969,9 @@ OCI_ACCELERATOR_S3_PREFIX=oci-accelerator
 - The endpoint must use HTTPS. For a store with a private CA, add the CA to the
   proxy's system trust store, or point `SSL_CERT_FILE` at a bundle that
   includes it. Verification can't be turned off.
+- The proxy doesn't follow redirects from the store. A store that answers with
+  a redirect counts as unavailable, so reads fall back to origin and uploads
+  fail.
 
 To disable S3, clear the bucket and the other S3 settings.
 

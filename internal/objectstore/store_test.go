@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,6 +222,57 @@ func TestOpenUsesOnlyTheConfiguredEndpoint(t *testing.T) {
 		if got != endpoint {
 			t.Errorf("endpoint = %q, want %q", got, endpoint)
 		}
+	}
+}
+
+// A redirect to HTTP would send signed requests and layer bytes in the clear,
+// so the client returns it as a failure instead of following it.
+func TestOpenDoesNotFollowRedirects(t *testing.T) {
+	var insecureRequests atomic.Int32
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		insecureRequests.Add(1)
+		writeObject(w, "layer bytes")
+	}))
+	t.Cleanup(insecure.Close)
+
+	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, insecure.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(endpoint.Close)
+
+	isolateAWSConfig(t)
+	bundle := t.TempDir() + "/ca.pem"
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: endpoint.Certificate().Raw})
+	if err := os.WriteFile(bundle, certificate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CA_BUNDLE", bundle)
+	t.Setenv("AWS_REGION", "us-west-2")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+
+	store, err := Open(context.Background(), Config{Bucket: "layers", Endpoint: endpoint.URL, PathStyle: true, FillTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	meta := testMeta("layer bytes")
+	if body, err := store.Fetch(context.Background(), meta); !errors.Is(err, errUnavailable) {
+		if body != nil {
+			body.Close()
+		}
+		t.Errorf("Fetch = %v, want errUnavailable", err)
+	}
+	if _, err := store.exists(context.Background(), meta.Digest); err == nil {
+		t.Error("exists followed the redirect")
+	}
+	// Go never follows a redirect for a PUT with a body that it can't replay,
+	// so only an empty body tests the client's own policy.
+	if err := store.put(context.Background(), testMeta(""), strings.NewReader("")); err == nil {
+		t.Error("put followed the redirect")
+	}
+	if got := insecureRequests.Load(); got != 0 {
+		t.Errorf("redirect target received %d requests, want 0", got)
 	}
 }
 
