@@ -28,8 +28,8 @@ the order a request meets it:
 [authorization](#authorizing-intercepted-requests),
 [what gets cached](#what-gets-cached), and
 [how the disk cache stores it](#disk-cache-storage).
-[Peer discovery](#peer-discovery-and-cache-delivery), which is optional, comes
-last.
+[Peer discovery](#peer-discovery-and-cache-delivery) and
+[object storage](#object-storage), which are optional, come last.
 
 ## Request flow
 
@@ -267,7 +267,7 @@ approval, and what happens without one, depends on the content.
 
 | Content | Reused without an upstream request when | Otherwise |
 | --- | --- | --- |
-| Digest manifests and blobs | The request has a live grant and the body is on disk | An upstream GET approves the request, then the body comes from disk, a peer, or origin |
+| Digest manifests and blobs | The request has a live grant and the body is on disk | An upstream GET approves the request, then the body comes from disk, a peer, S3, or origin |
 | Tag manifests, tag lists, and referrer lists, for a Bearer token in shared mode | The token has a live repository grant and a matching entry is cached | The request goes upstream, and Docker gets the fresh response |
 | Other mutable requests, including the catalog | An identical earlier request, including its credentials, is still cached | The request goes upstream, and Docker gets the fresh response |
 
@@ -281,12 +281,12 @@ Docker's `GET` upstream first, following any redirects. Only a cacheable
 `200 OK` counts as approval. Any other response, such as `401` or `404`, goes
 back to Docker unchanged. `GET /v2/` approves nothing.
 
-On this upstream path, the body can come from disk or a
-[peer](#fetching-from-a-peer), but the upstream response sets the cache key,
-metadata, response headers, and whether a grant is created. A disk hit without
-a reusable grant still sends the request upstream, including any redirects,
-but doesn't download the body. These requests may count toward registry rate
-limits.
+On this upstream path, the body can come from disk, a
+[peer](#fetching-from-a-peer), or [S3](#object-storage), but the upstream
+response sets the cache key, metadata, response headers, and whether a grant is
+created. A disk hit without a reusable grant still sends the request upstream,
+including any redirects, but doesn't download the body. These requests may
+count toward registry rate limits.
 
 ### Authorization grants
 
@@ -414,7 +414,7 @@ can receive it after their own upstream approval.
 A blob request with a `Range` header, such as a resumed layer download, goes
 upstream as a request for the whole blob. Docker still gets only the bytes it
 asked for. They come from disk if the blob is cached, or otherwise from the
-origin or peer stream that fills the cache.
+origin, a peer, or S3.
 
 A cache hit supports single, suffix, and multipart ranges. Before the blob is
 cached, a single range is cut from the full stream and returned as `206`, and a
@@ -523,8 +523,9 @@ The entry is published, with an atomic rename, only after the full length and
 SHA-256 digest match. The temporary file is discarded if the download fails,
 Docker disconnects from a non-ranged request, the digest doesn't match, or the
 fill runs past `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT`, which includes the time
-Docker takes to read the body. A download slower than the timeout still
-reaches Docker in full.
+Docker takes to read the body. Only a full GET from origin can keep streaming
+to Docker after the fill times out. See
+[timeout behavior](settings.md#timeout-behavior).
 
 Only one request fills an entry at a time. Others for the same object still
 get their own upstream approval, then wait up to
@@ -613,8 +614,9 @@ The peer serves only a committed entry with the same [cache key](#entries). A
 layer cached under another repository isn't shared.
 
 Until the peer's response headers pass validation, the approved origin stream
-stays open. A missing, busy, unreachable, or incompatible peer falls back to it
-without another GET.
+stays open. If the peer is missing, busy, unreachable, or incompatible, the
+accelerator tries [S3](#reading-from-s3) if configured. Otherwise it uses the
+open origin stream without another upstream GET.
 
 Once the peer is accepted, the origin stream closes and only the body comes
 from the peer. Docker still gets the origin response's headers. A failure after
@@ -635,3 +637,92 @@ connections don't. A peer can make an instance connect to any address it names.
 Peers share cached content within the fleet, never registry credentials or
 authorization grants. The serving peer trusts fleet membership, and the
 requesting instance remains responsible for upstream authorization.
+
+## Object storage
+
+Instances can also share cached content through an S3 bucket. Each instance
+uploads what it caches and reads what others uploaded. The bucket outlives any
+one instance, so a new host with an empty disk and no useful peers
+can still avoid downloading content from origin. See
+[object storage](deployment.md#object-storage) to set it up.
+
+### Reading from S3
+
+S3 takes the same place in a request as a peer, and comes after it. For a
+digest-addressed blob or manifest GET that it can cache, the accelerator:
+
+1. Gets [upstream approval](#approval-before-every-delivery), as for a peer.
+2. Uses a local entry, or waits for a fill already in progress.
+3. Tries a [peer](#fetching-from-a-peer).
+4. If no peer serves the object, tries S3.
+5. If S3 headers fail validation or don't arrive, uses the open origin stream.
+
+Until S3's response headers arrive and pass validation, the approved origin
+stream stays open. A missing object, an error, a `Content-Range` header, a
+length mismatch, or no headers within the
+[header time limit](settings.md#timeout-behavior) falls back to origin without
+another GET. A `403` counts as an error rather than a missing object, because
+S3 answers `403` for missing objects when the reader can't list the bucket.
+
+Once S3 is accepted, the origin stream closes and only the body comes from S3.
+Docker still gets the origin response's headers. As with a peer, the body is
+checked against its length and digest, and a failure after this point fails the
+request rather than switching to origin. `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT`
+bounds the whole transfer.
+
+### Objects are named by digest
+
+Each object is named `<prefix>/sha256/<hex>`. All repositories and registries
+that share a prefix use the same key for a given digest. You must trust every
+configured registry that shares the prefix to authorize access to those bytes.
+A registry that approves a digest and matching size can let a client read a
+layer uploaded from another registry. The digest verifies the bytes, not who
+can read them.
+
+For the same reason, the accelerator never reads S3 on the
+[grant](#authorization-grants) path. A repository grant lets a local entry
+filled under that repository skip the upstream request. An S3 object belongs to
+no repository, so a grant alone could otherwise fetch a digest that exists only
+in a repository the token can't read. A request with a live grant and a local
+miss goes upstream first.
+
+### Uploading to S3
+
+When a fill from origin or a peer commits to disk, the accelerator queues an
+upload of that entry. Fills that came from S3, and deliveries that weren't
+cached, aren't uploaded. A background worker then:
+
+1. Reopens the committed entry. If it was evicted in the meantime, the upload
+   is skipped. Queuing doesn't protect an entry from eviction. Reopening it
+   marks it recently used and prevents eviction until the worker closes it.
+2. Asks S3 whether the object exists, within the
+   [header time limit](settings.md#timeout-behavior). Any answer other than
+   found or missing counts as a failure, and nothing is written.
+3. Stores the entry's verified bytes with a single PUT if the object is
+   missing. `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` bounds the PUT.
+
+Objects over 5 GiB aren't uploaded, because a single PUT can't store them. At
+most four uploads run at once, and up to 256 wait in a queue. A full queue
+drops new uploads rather than delaying pulls. When the proxy stops, queued
+uploads are dropped and running ones are canceled.
+
+The AWS SDK can retry requests within their deadlines. The accelerator doesn't
+requeue uploads. If the bucket stores an object but the PUT response is lost,
+the upload can appear to fail. If the object is missing, another fill from
+origin or a peer can queue it again. Local hits don't trigger uploads.
+
+Two workers can both see a missing object before either PUT finishes. Both
+write the same verified bytes, but duplicate PUTs cost requests and bandwidth
+and can create extra versions in a versioned bucket.
+
+### What the bucket can and can't do
+
+Anyone who can write to the bucket is trusted like a fleet member. Full reads
+are protected by the digest check, but a range that ends before the blob does
+relies on that trust, as it does for peers. Anyone who can read the bucket gets
+every object in it, including layers of private images, so restrict bucket
+access as you would `ca.key`.
+
+The bucket holds content, never registry credentials or authorization grants.
+Credentials for the bucket itself come from the standard AWS configuration, and
+the accelerator connects to it only over verified HTTPS.

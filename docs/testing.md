@@ -32,9 +32,10 @@ GOTOOLCHAIN=local CGO_ENABLED=1 bash .buildkite/check.sh
 | `internal/cache` | Disk cache admission, fills, eviction, startup recovery, permissions, and key listing order |
 | `internal/config` | Settings, dotenv parsing, and validation |
 | `internal/hostport` | Host and port parsing |
+| `internal/objectstore` | S3 reads and uploads against a local TLS fake S3: object naming, verification, misses, failures, timeouts, queue limits, shutdown, and endpoint and region handling |
 | `internal/peering` | Discovery, membership, persistence, node IDs, key listing, hint fetching, and entry transfers |
-| `internal/proxy` | Interception, forwarding, authorization grants, disk and mutable caching, ranges, uploads, peer-sourced delivery, and shutdown |
-| `cmd/oci-accelerator` | Commands, startup, signals, metrics, and peering in a running service, including restart |
+| `internal/proxy` | Interception, forwarding, authorization grants, disk and mutable caching, ranges, uploads, peer- and S3-sourced delivery, and shutdown |
+| `cmd/oci-accelerator` | Commands, startup, signals, metrics, S3 startup, and peering in a running service, including restart |
 | `integration` | Test fixtures, process supervision, and release pipeline scripts. Acceptance suites skip unless opted in |
 
 ### Platform support

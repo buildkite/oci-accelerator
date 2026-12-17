@@ -7,17 +7,30 @@ import (
 	"github.com/buildkite/oci-accelerator/internal/cache"
 )
 
+// countedBody meters the bytes read from one body source.
 type countedBody struct {
 	io.ReadCloser
-	stats *requestStats
-	peer  bool
+	stats  *requestStats
+	source bodySource
 }
+
+// bodySource identifies where a response body came from.
+type bodySource int
+
+const (
+	originSource bodySource = iota
+	peerSource
+	objectStoreSource
+)
 
 func (b *countedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if b.peer {
+	switch b.source {
+	case peerSource:
 		b.stats.peerBytes += int64(n)
-	} else {
+	case objectStoreSource:
+		b.stats.s3Bytes += int64(n)
+	default:
 		b.stats.upstreamBytes += int64(n)
 	}
 	return n, err
@@ -27,9 +40,10 @@ func (b *countedBody) Read(p []byte) (int, error) {
 // Cache failures must never replace the upstream stream's bytes or errors.
 type fillingBody struct {
 	io.ReadCloser
-	fill  *cache.Fill
-	ctx   context.Context
-	stats *requestStats
+	fill      *cache.Fill
+	ctx       context.Context
+	stats     *requestStats
+	committed func() // optional, called once the fill is published.
 }
 
 // Read mirrors the upstream stream into the cache fill, never altering the bytes
@@ -60,6 +74,8 @@ func (b *fillingBody) Read(p []byte) (int, error) {
 			b.stats.fill = "stored"
 			if b.fill.Commit() != nil {
 				b.stats.fill = "failed"
+			} else if b.committed != nil {
+				b.committed()
 			}
 			b.fill = nil
 		} else {

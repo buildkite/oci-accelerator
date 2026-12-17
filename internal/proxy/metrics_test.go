@@ -23,7 +23,7 @@ func TestMetricsSnapshotCopiesAllFieldsAndOwnsMaps(t *testing.T) {
 	m.upstream = 2
 	m.activeRequests = 6
 	m.activeWaits = 7
-	s := &requestStats{cache: "miss", fill: "stored", wait: "complete", fallback: "retry", reject: "vary", upstreamBytes: 3, immutable: true, peer: "unavailable"}
+	s := &requestStats{cache: "miss", fill: "stored", wait: "complete", fallback: "retry", reject: "vary", upstreamBytes: 3, immutable: true, peer: "unavailable", s3: "miss", s3Bytes: 5}
 	m.finish(s, "complete", http.StatusOK, 20*time.Millisecond, 4)
 	want := metricsSnapshot{
 		requests:        map[string]uint64{"complete": 1},
@@ -34,9 +34,11 @@ func TestMetricsSnapshotCopiesAllFieldsAndOwnsMaps(t *testing.T) {
 		fallback:        map[string]uint64{"retry": 1},
 		rejects:         map[string]uint64{"vary": 1},
 		peers:           map[string]uint64{"unavailable": 1},
+		s3:              map[string]uint64{"miss": 1},
 		upstream:        2,
 		upstreamBytes:   3,
 		downstreamBytes: 4,
+		s3Bytes:         5,
 		servedBytes:     map[string]uint64{"cache": 0, "origin": 4},
 		servedEntries:   map[string]uint64{"cache": 0, "origin": 1},
 		durations:       [8]uint64{0, 1},
@@ -48,7 +50,7 @@ func TestMetricsSnapshotCopiesAllFieldsAndOwnsMaps(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("snapshot = %+v, want %+v", got, want)
 	}
-	for _, counts := range []map[string]uint64{got.requests, got.statuses, got.cache, got.fills, got.waits, got.fallback, got.rejects, got.peers, got.servedBytes, got.servedEntries} {
+	for _, counts := range []map[string]uint64{got.requests, got.statuses, got.cache, got.fills, got.waits, got.fallback, got.rejects, got.peers, got.s3, got.servedBytes, got.servedEntries} {
 		for key := range counts {
 			counts[key]++
 		}

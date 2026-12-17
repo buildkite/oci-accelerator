@@ -15,7 +15,8 @@ import (
 // 3. an error if cancelled while waiting.
 func (t registryTransport) resolveResponse(req *http.Request, resp *http.Response, permitted, mayWait bool, stats *requestStats) (response *http.Response, retry bool, err error) {
 	// Meter every upstream byte read, whatever the outcome below.
-	resp.Body = &countedBody{ReadCloser: resp.Body, stats: stats}
+	stream := &countedBody{ReadCloser: resp.Body, stats: stats}
+	resp.Body = stream
 
 	// Bypass when caching is off or this response isn't permitted to be cached.
 	if t.cache == nil || !permitted {
@@ -62,7 +63,8 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		return resp, false, nil
 	}
 
-	// Begin a new fill. If admission is refused, bypass and record why.
+	// Begin a new fill. If admission is refused, record why and still try
+	// remote bytes below, streaming them without storing.
 	fill, err := t.cache.Begin(meta)
 	if err != nil {
 		stats.fill = "bypass"
@@ -72,20 +74,23 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		}
 	}
 
-	// Hints change only the body source, never origin approval or headers.
-	// Admit the fill first so concurrent requests can coalesce while peer
-	// headers arrive. Even an object that cannot be stored can use peer bytes.
-	if t.fetchPeer != nil {
-		if body, err := t.fetchPeer(req.Context(), meta); err == nil {
-			resp.Body.Close()
-			resp.Body = &countedBody{ReadCloser: body, stats: stats, peer: true}
-			stats.peer = "hit"
-		} else {
-			stats.peer = "unavailable"
-		}
+	// Remote sources change only the body, never origin approval or headers.
+	// Admit the fill first so concurrent requests can coalesce while remote
+	// headers arrive. Even an object that cannot be stored can use remote bytes.
+	if remote := t.remoteBody(req.Context(), meta, stats); remote != nil {
+		stream.Close()
+		stream = remote
+		resp.Body = stream
 	}
+
 	if fill == nil {
 		return resp, false, nil
+	}
+
+	// Share each committed fill through the bucket, unless it came from there.
+	var committed func()
+	if t.uploadObjectStore != nil && stream.source != objectStoreSource {
+		committed = func() { t.uploadObjectStore(meta) }
 	}
 
 	if fetch, _ := req.Context().Value(rangeFetchKey{}).(*rangeFetch); fetch != nil {
@@ -102,8 +107,8 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		// Only the pump owns these mutable counters. Request metrics must not
 		// race or double count a fill that outlives the response handler.
 		background := &requestStats{fill: "none"}
-		resp.Body.(*countedBody).stats = background
-		body := &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: background}
+		stream.stats = background
+		body := &fillingBody{ReadCloser: stream, fill: fill, ctx: req.Context(), stats: background, committed: committed}
 		stats.fill = "background"
 
 		// Hand the body to the background pump, returning its client-facing pipe as the response body.
@@ -113,7 +118,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 	}
 
 	// Mirror the upstream stream into the fill as the client reads it.
-	resp.Body = &fillingBody{ReadCloser: resp.Body, fill: fill, ctx: req.Context(), stats: stats}
+	resp.Body = &fillingBody{ReadCloser: stream, fill: fill, ctx: req.Context(), stats: stats, committed: committed}
 	return resp, false, nil
 }
 
@@ -168,3 +173,45 @@ func (t registryTransport) waitForFill(ctx context.Context, resp *http.Response,
 	stats.fallback = "retry"
 	return nil, true, nil
 }
+
+// remoteBody tries a peer, then the object store, after upstream approved
+// this request. It returns the first accepted body, or nil when the approved
+// origin body should be used. Neither source runs on the grant path, because
+// the object store names objects by digest alone.
+func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, stats *requestStats) *countedBody {
+	ctx = remoteFetchContext{ctx}
+
+	if t.fetchPeer != nil {
+		if body, err := t.fetchPeer(ctx, meta); err == nil {
+			stats.peer = "hit"
+			return &countedBody{ReadCloser: body, stats: stats, source: peerSource}
+		}
+		stats.peer = "unavailable"
+	}
+
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	if t.fetchObjectStore != nil {
+		body, err := t.fetchObjectStore(ctx, meta)
+		switch {
+		case err == nil:
+			stats.s3 = "hit"
+			return &countedBody{ReadCloser: body, stats: stats, source: objectStoreSource}
+		case ctx.Err() != nil:
+			// A client that went away says nothing about the bucket's health.
+		case errors.Is(err, cache.ErrMiss):
+			stats.s3 = "miss"
+		default:
+			stats.s3 = "unavailable"
+		}
+	}
+	return nil
+}
+
+// Keep cancellation and deadlines, but hide the reverse proxy's HTTP trace.
+// Otherwise it forwards informational responses from peers and S3 to clients.
+type remoteFetchContext struct{ context.Context }
+
+func (remoteFetchContext) Value(any) any { return nil }

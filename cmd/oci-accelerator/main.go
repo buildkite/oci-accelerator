@@ -34,8 +34,8 @@ func main() {
 // run dispatches initialization commands or starts the proxy until ctx is cancelled.
 // It takes ownership of each listener returned by listen, which tests replace to
 // avoid binding real sockets. Deferred cleanup runs in reverse startup order
-// (peer service, metrics server, proxy listener, then cache), and its errors are joined with
-// any serving or shutdown error.
+// (peer service, metrics server, uploader, proxy listener, then cache).
+// Cleanup errors are joined with any serving or shutdown error.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen func(string, string) (net.Listener, error)) (runErr error) {
 	if len(args) > 0 {
 		switch args[0] {
@@ -60,6 +60,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen fu
 		return fmt.Errorf("CA startup failed: %w", err)
 	}
 
+	// Open the bucket before binding listeners, so bad AWS configuration
+	// stops startup before this instance serves or joins a fleet.
+	objects, err := openObjectStore(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
 	store, closeStore, err := openCacheStore(cfg, logger)
 	if err != nil {
 		return err
@@ -73,6 +80,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen fu
 	defer func() { runErr = errors.Join(runErr, closeProxyListener(listener)) }()
 
 	p := proxy.New(cfg, signer, logger, store)
+
+	// Install S3 before the metrics server starts reading upload stats.
+	if objects != nil {
+		p.SetObjectStoreFetcher(objects.Fetch)
+
+		// Deferred after the cache, so uploads stop before the cache closes.
+		uploads := startUploads(objects, store)
+		defer uploads.Close()
+		p.SetObjectStoreUploader(uploads.Enqueue, uploads.Stats)
+	}
 
 	metricsDone, stopMetrics, err := startMetrics(cfg, p, listen)
 	if err != nil {

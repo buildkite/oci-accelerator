@@ -35,6 +35,13 @@ holding it can impersonate registries and peers
 The CA download is unauthenticated, so verify its fingerprint through a trusted
 channel before installing it ([details](#trust-the-ca)).
 
+### Object storage bucket
+
+If you enable [object storage](#object-storage), anyone who can read the bucket
+gets every cached layer, including layers of private images. Anyone who can
+write to it is trusted like a fleet member. Restrict bucket access as you would
+`ca.key` ([details](how-it-works.md#what-the-bucket-can-and-cant-do)).
+
 ### Upstream TLS and credentials
 
 Upstream TLS is always verified using the proxy process's system trust store.
@@ -581,6 +588,7 @@ fields:
 | `upstream_get_attempts` | Upstream GET connection-acquisition attempts for this request, including redirects, transport retries, and failures before sending. Not an AWS API count. HEAD and writes report zero even when forwarded |
 | `upstream_body_bytes` | Bytes read from the upstream body, excluding transport read-ahead and detached fills. Not a wire measurement |
 | `peer`, `peer_body_bytes` | Peer source selection (`hit` or `unavailable`) and bytes read from the peer body |
+| `s3`, `s3_body_bytes` | S3 source selection (`hit`, `miss`, or `unavailable`) and bytes read from the S3 body, excluding detached fills. Empty when S3 wasn't tried or the client went away |
 
 A `cache=hit` can still have upstream GET attempts for authorization. Use
 `upstream_get_attempts` to distinguish these deliveries from hits that reuse
@@ -669,6 +677,7 @@ covers the 15-second default either way.
 | Known peers and node ID | Kept in `OCI_ACCELERATOR_PEER_STATE_DIR` when peering is enabled |
 | Peer key hints | Memory only, fetched again from every known peer at startup |
 | Peer reachability | Re-checked, not persisted |
+| Queued S3 uploads | Dropped and not retried ([uploading to S3](how-it-works.md#uploading-to-s3)) |
 
 ## CA management
 
@@ -930,6 +939,119 @@ These logs include the peer address but never raw network errors or
 credentials. A peer listener failure stops the process rather than leaving
 peering silently unavailable.
 
+## Object storage
+
+Object storage lets instances share cached content through an S3 bucket. Each
+instance uploads what it caches, and reads from the bucket on a miss after
+upstream approval and after peers. It works with or without peering. Before
+you share a prefix, check
+[which registries to trust](how-it-works.md#objects-are-named-by-digest).
+
+### Set up S3
+
+Create a private bucket with S3 Block Public Access and encryption at rest
+turned on. Then add the bucket's URL to your existing configuration:
+
+```sh
+OCI_ACCELERATOR_S3_URL=s3://ci-image-cache/oci-accelerator
+```
+
+The URL has the form `s3://bucket[/prefix][?endpoint=host[:port]]`. The host is
+the bucket name. The optional path is a prefix that keeps the cache's objects
+in one folder. The optional `endpoint` selects an S3-compatible store instead
+of AWS.
+
+| Use case | `OCI_ACCELERATOR_S3_URL` |
+| --- | --- |
+| AWS, whole bucket | `s3://ci-image-cache` |
+| AWS, under a prefix | `s3://ci-image-cache/oci-accelerator` |
+| AWS, shared bucket with a nested prefix | `s3://shared-artifacts/ci/oci-accelerator` |
+| AWS, bucket name with dots | `s3://ci.image.cache` |
+| AWS, prefix with a space | `s3://ci-image-cache/team%20a` |
+| MinIO on a custom port | `s3://ci-image-cache?endpoint=minio.internal.example:9000` |
+| Ceph Object Gateway, under a prefix | `s3://ci-image-cache/oci?endpoint=rgw.internal.example` |
+| Store addressed by IP | `s3://ci-image-cache?endpoint=10.0.4.20:9000` |
+| Store addressed by IPv6 | `s3://ci-image-cache?endpoint=[2001:db8::1]:9000` |
+| Cloudflare R2 | `s3://ci-image-cache?endpoint=<account-id>.r2.cloudflarestorage.com` |
+| Google Cloud Storage | `s3://ci-image-cache?endpoint=storage.googleapis.com` |
+
+#### Write the URL
+
+- Percent-encode a space, `%`, `?`, or `#` in the prefix, such as `%20` for a
+  space. The prefix can't end with a slash or contain empty segments.
+- Write the endpoint as a host and optional port only. Don't add `https://`, a
+  path, or credentials. The proxy always reaches a custom endpoint over HTTPS
+  and addresses objects as `https://host/bucket/key`.
+- `endpoint` is the only query parameter. Region and credentials come from the
+  AWS configuration below.
+- Quote a URL that contains `?` on a command line, such as
+  `docker run -e 'OCI_ACCELERATOR_S3_URL=s3://ci-image-cache?endpoint=minio.internal.example:9000'`,
+  because some shells expand `?` as a wildcard. Don't quote it in
+  `.env.container`, because Docker keeps the quotes.
+
+#### Configure AWS access
+
+- Credentials and region come only from the standard AWS configuration, such
+  as `AWS_REGION` with an EC2 instance role, an ECS task role, EKS Pod Identity,
+  or IRSA. There are no proxy settings for credentials. For other stores, set
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to the store's keys.
+- Startup fails if no region resolves. The region isn't read from instance
+  metadata, so set `AWS_REGION` on EC2 too. `--check` doesn't load AWS
+  configuration, so it can't catch this. Cloudflare documents `auto` as the
+  [R2 region](https://developers.cloudflare.com/r2/api/s3/api/#bucket-region).
+- For S3 bucket requests, the proxy ignores `AWS_ENDPOINT_URL`,
+  `AWS_ENDPOINT_URL_S3`, and endpoints in AWS config files. Use the URL's
+  `endpoint` instead. Credential providers still use standard AWS settings.
+- For a store with a private CA, add the CA to the proxy's system trust store,
+  or point `SSL_CERT_FILE` at a bundle that includes it. Verification can't be
+  turned off.
+- The proxy doesn't follow redirects from the store. A store that answers with
+  a redirect counts as unavailable, so reads fall back to origin and uploads
+  fail.
+
+The proxy's tests use AWS S3's API behavior. Other stores implement a
+compatible subset of the API, but the proxy isn't tested against them. Google
+Cloud Storage needs [HMAC keys](https://docs.cloud.google.com/storage/docs/authentication/hmackeys).
+
+To disable S3, clear `OCI_ACCELERATOR_S3_URL`.
+
+### Grant bucket access
+
+Give the proxy's role read and write access to objects under the prefix, and
+permission to list the bucket. Uploads check for an existing object with
+`s3:GetObject` before writing with `s3:PutObject`. Without `s3:ListBucket`, S3
+answers `403` instead of `404` for missing objects, so every miss counts as
+`unavailable` in `oci_accelerator_s3_fetches_total` and every upload fails. See
+AWS's [GetObject
+permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+Listing covers every key in the bucket, so use a bucket dedicated to the cache.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::ci-image-cache/oci-accelerator/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::ci-image-cache"
+    }
+  ]
+}
+```
+
+### Expire old objects
+
+The proxy never deletes objects and never starts multipart uploads, so there are
+no incomplete uploads to clean up. Add an S3 lifecycle rule that expires objects
+under the prefix after a number of days that suits your storage budget. S3
+expires objects by age, not by last use, so a popular layer must be stored again
+after it expires.
+
 ## Configuration
 
 Configuration comes from three sources, each overriding the one before:
@@ -959,6 +1081,7 @@ string is an explicit value:
 - Empty `OCI_ACCELERATOR_PEER_ADVERTISE` and `OCI_ACCELERATOR_PEER_STATE_DIR`
   are valid only while peering is disabled. Empty `OCI_ACCELERATOR_PEER_SEEDS`
   is always valid.
+- Empty `OCI_ACCELERATOR_S3_URL` disables object storage.
 - Any other empty value fails validation, including the required registries
   and paths.
 
@@ -1037,6 +1160,8 @@ rejected. You can configure private registries explicitly.
 | Mutable captures and retained response memory | 32 MiB accounted, not process RSS |
 | Mutable response body and retained headers | 1 MiB body, 64 KiB headers |
 | Mutable concurrent captures and indexed entries | 16 captures, 1,024 entries |
+| S3 GET headers and HEAD requests | [2 seconds each](settings.md#timeout-behavior) |
+| S3 uploads | 4 at once, 256 queued, objects up to 5 GiB |
 | Root CA validity | 10 years |
 | Leaf certificate validity | At most 24 hours |
 | Intercepted protocols | TLS 1.2 or newer, HTTP/1.1 |
@@ -1099,6 +1224,11 @@ responses affect an existing grant.
 | Pulls work but no request records show the registry | The registry is missing from `OCI_ACCELERATOR_REGISTRIES` (the port must match), listed in `no-proxy`, or Docker wasn't restarted. Fix the registry list or [Docker's proxy configuration](#point-docker-at-the-proxy) |
 | Revoked access, a moved tag, or a deleted image still appears briefly | A live [grant](#authorization-grants) or [mutable response](#mutable-response-cache) is still in use. Wait for expiry, or turn off reuse ([authorization of cached content](#authorization-of-cached-content), [stale mutable metadata](#stale-mutable-metadata)) |
 | The first pull from cache after a restart is slow | Each body is rehashed on first use. This is expected, and later hits skip the rehash |
+| Startup fails with `S3 startup failed` | No AWS region resolved, or the AWS configuration couldn't load, for example because `AWS_PROFILE` names a missing profile. Set `AWS_REGION` and check the AWS config files ([set up S3](#set-up-s3)) |
+| `oci_accelerator_s3_uploads_total{outcome="failed"}` keeps rising | The role lacks `s3:PutObject` or `s3:ListBucket`, the bucket name is wrong, or the bucket is slow or unreachable ([grant bucket access](#grant-bucket-access)) |
+| `oci_accelerator_s3_uploads_total{outcome="dropped"}` keeps rising | Pulls cache content faster than four uploads can store it. Dropped entries aren't retried ([uploading to S3](how-it-works.md#uploading-to-s3)) |
+| `oci_accelerator_s3_fetches_total{outcome="unavailable"}` keeps rising | The bucket is unreachable, the bucket name is wrong, or the role lacks `s3:GetObject` or `s3:ListBucket` ([grant bucket access](#grant-bucket-access)) |
+| Full pulls of one digest repeatedly fail after an S3 hit | Check the [object](how-it-works.md#objects-are-named-by-digest) against its SHA-256 digest. A corrupt object of the expected size can pass the header check and fail during streaming. If you confirm corruption, delete that key. The proxy doesn't repair it automatically. The next successful origin fill can upload a replacement |
 | Peers don't form a fleet, or peer warnings appear in logs | Usually an unreachable advertised address, NAT, or a node ID collision. Check `OCI_ACCELERATOR_PEER_ADVERTISE` and [limits and state](#limits-and-state), including its log message table |
 | `.ca-init-*` directories in the CA parent | A crash or SIGKILL interrupted CA initialization. [Clean up staging directories](#clean-up-staging-directories) |
 | Compose warns about existing volumes | The volumes were created by `docker run`. This is expected. Run only one proxy against them |
@@ -1110,6 +1240,10 @@ responses affect an existing grant.
 - Peering tries one provider per miss, with no shared filesystem, coordinated
   eviction, or prefetch. After a peer stream is accepted, a failure can't
   switch to origin, so the client must retry.
+- After an S3 stream is accepted, a failure can't switch to origin either.
+- Objects over 5 GiB aren't uploaded to S3.
+- Enabling S3 doesn't upload existing cache entries. Only a new
+  [origin or peer fill](how-it-works.md#uploading-to-s3) queues an upload.
 - No Kubernetes manifests are provided.
 - See the [testing guide](testing.md#current-limitations) for what the tests
   don't cover.
