@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -24,23 +25,49 @@ import (
 
 func TestObjectStoreFillRequiresOriginApprovalAndThenServesLocally(t *testing.T) {
 	const content = "authorized object store bytes"
+	objects, requests := testBucket(t, content)
 	var gets atomic.Int32
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gets.Add(1)
+		first := gets.Add(1) == 1
 		if r.Header.Get("Authorization") != "Bearer allowed" {
 			http.Error(w, "denied", http.StatusUnauthorized)
 			return
 		}
+
 		blobHeaders(w, content)
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		// Neither S3 nor local hits may consume the origin body.
-		<-r.Context().Done()
+		if first {
+			io.WriteString(w, content)
+		} else {
+			// An origin fallback must be distinguishable from either hit.
+			io.WriteString(w, strings.Repeat("x", len(content)))
+		}
 	}))
-	defer origin.Close()
+	t.Cleanup(origin.Close)
+
+	seed, writer := cacheFixture(t, origin, 1<<20, nil)
+	seed.SetObjectStoreFetcher(objects.Fetch)
+	uploads := objectstore.NewUploader(objects, func(ctx context.Context, meta cache.Metadata) (io.ReadSeekCloser, error) {
+		return seed.cache.Get(ctx, meta)
+	})
+	t.Cleanup(uploads.Close)
+	seed.SetObjectStoreUploader(uploads.Enqueue, uploads.Stats)
+
+	resp, got := getBlob(t, writer, origin.URL+blobURL(content), "Bearer allowed")
+	if resp.StatusCode != 200 || got != content {
+		t.Fatalf("cold delivery = %d %q", resp.StatusCode, got)
+	}
+	awaitNoActiveRequests(t, seed)
+	if !waitUntil(waitTestTimeout, func() bool { return uploads.Stats().Outcomes["uploaded"] == 1 }) {
+		t.Fatalf("upload = %+v", uploads.Stats())
+	}
+	misses := seed.metrics.snapshot().s3["miss"]
+	if seed.cache.Stats().Entries != 1 || misses != 1 || requests() != "GET HEAD PUT" {
+		t.Fatalf("cold cache = %+v, S3 misses = %d, bucket requests = %s", seed.cache.Stats(), misses, requests())
+	}
+
+	// Start with a fresh disk cache and the same bucket.
 	p, client := cacheFixture(t, origin, 1<<20, nil)
-	objects := &remoteBodyStub{content: content}
-	p.SetObjectStoreFetcher(objects.fetch)
+	p.SetObjectStoreFetcher(objects.Fetch)
 
 	for i := 1; i <= 2; i++ {
 		resp, got := getBlob(t, client, origin.URL+blobURL(content), "Bearer allowed")
@@ -49,16 +76,76 @@ func TestObjectStoreFillRequiresOriginApprovalAndThenServesLocally(t *testing.T)
 		}
 		awaitNoActiveRequests(t, p)
 	}
-	resp, got := getBlob(t, client, origin.URL+blobURL(content), "Bearer denied")
+
+	resp, got = getBlob(t, client, origin.URL+blobURL(content), "Bearer denied")
 	if resp.StatusCode != 401 || got != "denied\n" {
 		t.Fatalf("denial = %d %q", resp.StatusCode, got)
 	}
 	awaitNoActiveRequests(t, p)
 
 	m := p.metrics.snapshot()
-	if gets.Load() != 3 || objects.requests.Load() != 1 || m.s3["hit"] != 1 || m.s3Bytes != uint64(len(content)) ||
+	if gets.Load() != 4 || requests() != "GET HEAD PUT GET" || m.s3["hit"] != 1 || m.s3Bytes != uint64(len(content)) ||
 		m.servedEntries["s3"] != 1 || m.servedEntries["cache"] != 1 || m.upstreamBytes != uint64(len("denied\n")) || p.cache.Stats().Entries != 1 {
-		t.Fatalf("origin=%d s3=%d metrics=%+v store=%+v", gets.Load(), objects.requests.Load(), m, p.cache.Stats())
+		t.Fatalf("origin=%d s3=%s metrics=%+v store=%+v", gets.Load(), requests(), m, p.cache.Stats())
+	}
+}
+
+func testBucket(t *testing.T, content string) (*objectstore.Store, func() string) {
+	t.Helper()
+	key := fmt.Sprintf("/layers/ci/sha256/%x", sha256.Sum256([]byte(content)))
+	var mu sync.Mutex
+	var methods []string
+	var stored []byte
+	bucket := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != key {
+			t.Errorf("bucket path = %q, want %q", r.URL.Path, key)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		methods = append(methods, r.Method)
+		switch r.Method {
+		case http.MethodPut:
+			data, err := io.ReadAll(r.Body)
+			if err != nil || string(data) != content {
+				t.Errorf("PUT body = %q, error %v", data, err)
+			}
+			stored = data
+		case http.MethodGet, http.MethodHead:
+			if stored == nil {
+				w.WriteHeader(http.StatusNotFound)
+				io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
+				return
+			}
+			w.Write(stored)
+		}
+	}))
+	t.Cleanup(bucket.Close)
+
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: bucket.Certificate().Raw})
+	if err := os.WriteFile(bundle, cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CA_BUNDLE", bundle)
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_DEFAULT_PROFILE", "")
+	t.Setenv("AWS_REGION", "us-west-2")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+
+	store, err := objectstore.Open(t.Context(), objectstore.Config{Bucket: "layers", Prefix: "ci", Endpoint: bucket.URL, FillTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(methods, " ")
 	}
 }
 
