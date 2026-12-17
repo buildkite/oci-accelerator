@@ -32,6 +32,7 @@ func TestUploaderStoresOnlyMissingObjects(t *testing.T) {
 			if tc.exists {
 				bucket.objects[wantPath] = "layer bytes"
 			}
+
 			store := testStore(t, Config{Prefix: "team"}, bucket.serve)
 			var opened, closed atomic.Int32
 			uploader := NewUploader(store, countingOpen("layer bytes", &opened, &closed))
@@ -39,6 +40,8 @@ func TestUploaderStoresOnlyMissingObjects(t *testing.T) {
 
 			uploader.Enqueue(meta)
 			stats := awaitUploads(t, uploader, 1)
+			uploader.Close()
+
 			if opened.Load() != 1 || closed.Load() != 1 {
 				t.Errorf("entries opened %d, closed %d", opened.Load(), closed.Load())
 			}
@@ -46,6 +49,7 @@ func TestUploaderStoresOnlyMissingObjects(t *testing.T) {
 			if stats.Outcomes[tc.outcome] != 1 || bucket.puts.Load() != tc.wantPuts || bucket.objects[wantPath] != "layer bytes" {
 				t.Fatalf("stats=%+v puts=%d objects=%v", stats, bucket.puts.Load(), bucket.objects)
 			}
+
 			wantBytes := uint64(0)
 			if tc.wantPuts == 1 {
 				wantBytes = uint64(meta.Size)
@@ -59,18 +63,16 @@ func TestUploaderStoresOnlyMissingObjects(t *testing.T) {
 }
 
 func TestUploaderSkipsWhatItCantUpload(t *testing.T) {
-	meta := testMeta("layer bytes")
-
 	for _, tc := range []struct {
 		name, outcome string
 		open          func(context.Context, cache.Metadata) (io.ReadSeekCloser, error)
 		head          int
 		slow          bool
-		maxSize       int64
+		size          int64
 		wantRequests  int32
 	}{
-		{name: "oversized", outcome: "oversized", open: openString("layer bytes"), maxSize: 4},
-		{name: "evicted", outcome: "evicted", open: func(context.Context, cache.Metadata) (io.ReadSeekCloser, error) {
+		{name: "oversized", outcome: "oversized", open: openString("layer bytes"), size: maxUploadObjectSize + 1},
+		{name: "evicted at size limit", outcome: "evicted", size: maxUploadObjectSize, open: func(context.Context, cache.Metadata) (io.ReadSeekCloser, error) {
 			return nil, cache.ErrMiss
 		}},
 		// A HEAD that S3 refuses or doesn't answer in time must not lead to a PUT.
@@ -84,12 +86,15 @@ func TestUploaderSkipsWhatItCantUpload(t *testing.T) {
 				t.Cleanup(func() { close(release) })
 				bucket.block = release
 			}
+
 			store := testStore(t, Config{}, bucket.serve)
 			store.headerTimeout = 50 * time.Millisecond
 			uploader := NewUploader(store, tc.open)
 			defer uploader.Close()
-			if tc.maxSize != 0 {
-				uploader.maxObjectSize = tc.maxSize
+
+			meta := testMeta("layer bytes")
+			if tc.size != 0 {
+				meta.Size = tc.size
 			}
 
 			uploader.Enqueue(meta)

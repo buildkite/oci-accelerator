@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -33,12 +32,11 @@ type UploadStats struct {
 
 // Uploader copies committed cache entries to the bucket in the background.
 // Each upload reopens the entry through open, checks whether the object
-// exists, and stores it only when it's missing. Enqueue never blocks: a full
-// queue drops the upload.
+// exists, and stores it only when it's missing. Enqueue drops the upload
+// rather than waiting for space in a full queue.
 type Uploader struct {
-	store         *Store
-	open          func(context.Context, cache.Metadata) (io.ReadSeekCloser, error)
-	maxObjectSize int64
+	store *Store
+	open  func(context.Context, cache.Metadata) (io.ReadSeekCloser, error)
 
 	queue   chan cache.Metadata
 	ctx     context.Context
@@ -56,13 +54,12 @@ type Uploader struct {
 func NewUploader(store *Store, open func(context.Context, cache.Metadata) (io.ReadSeekCloser, error)) *Uploader {
 	ctx, cancel := context.WithCancel(context.Background())
 	u := &Uploader{
-		store:         store,
-		open:          open,
-		maxObjectSize: maxUploadObjectSize,
-		queue:         make(chan cache.Metadata, uploadQueueSize),
-		ctx:           ctx,
-		cancel:        cancel,
-		outcomes:      map[string]uint64{},
+		store:    store,
+		open:     open,
+		queue:    make(chan cache.Metadata, uploadQueueSize),
+		ctx:      ctx,
+		cancel:   cancel,
+		outcomes: map[string]uint64{},
 	}
 
 	for range uploadWorkers {
@@ -75,7 +72,7 @@ func NewUploader(store *Store, open func(context.Context, cache.Metadata) (io.Re
 // Enqueue schedules an upload of a committed entry. Call it only for entries
 // that didn't come from the bucket.
 func (u *Uploader) Enqueue(meta cache.Metadata) {
-	if meta.Size > u.maxObjectSize {
+	if meta.Size > maxUploadObjectSize {
 		u.record("oversized", 0)
 		return
 	}
@@ -172,10 +169,8 @@ func (u *Uploader) record(outcome string, bytes uint64) {
 // so a slow bucket or a missing permission gets no PUT. A HEAD response has no
 // body, so a missing bucket looks like a missing object, and its PUT fails.
 func (s *Store) exists(ctx context.Context, digest string) (bool, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, s.headerTimeout)
 	defer cancel()
-	headers := time.AfterFunc(s.headerTimeout, cancel)
-	defer headers.Stop()
 
 	_, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(s.bucket),
