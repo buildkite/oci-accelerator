@@ -45,7 +45,7 @@ AWS configuration, such as `AWS_REGION`. See
 
 | Environment variable | Default | Notes |
 | --- | --- | --- |
-| `OCI_ACCELERATOR_S3_URL` | Disabled | `s3://bucket[/prefix][?endpoint=host[:port]]`. Setting it enables object storage. The prefix is percent-decoded, valid UTF-8 without control characters, at most 952 bytes, with no trailing slash or empty segments. The endpoint is a host and optional port, reached over HTTPS with path-style addressing. Without an endpoint, the proxy uses AWS |
+| `OCI_ACCELERATOR_S3_URL` | Disabled | `s3://bucket[/prefix][?endpoint=host[:port]]`. Setting it enables object storage. The decoded prefix must be valid UTF-8 without control characters and at most 952 bytes. See [prefix and endpoint rules](deployment.md#write-the-url). Without an endpoint, the proxy uses AWS |
 
 ## Metrics
 
