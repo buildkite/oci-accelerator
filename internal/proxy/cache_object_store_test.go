@@ -228,7 +228,7 @@ func TestRemoteBodyDoesNotBlameObjectStoreForCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	stats := &requestStats{}
-	tr := registryTransport{fetchObject: func(ctx context.Context, _ cache.Metadata) (io.ReadCloser, error) {
+	tr := registryTransport{fetchObjectStore: func(ctx context.Context, _ cache.Metadata) (io.ReadCloser, error) {
 		return nil, ctx.Err()
 	}}
 

@@ -26,17 +26,17 @@ func (p *Proxy) interceptHandler(target hostport.HostPort) http.Handler {
 		// Route upstream calls through the transport that adds caching,
 		// fill-wait, redirect and SSRF handling.
 		Transport: registryTransport{
-			upstream:        p.transport,
-			cache:           p.cache,
-			metrics:         p.metrics,
-			fillWaitTimeout: p.cfg.Cache.FillWaitTimeout,
-			authorization:   p.authorization,
-			mutable:         p.mutable,
-			mutableShared:   p.cfg.Cache.MutableShared,
-			startRangeFetch: p.startRangeFetch,
-			fetchPeer:       p.fetchPeer,
-			fetchObject:     p.fetchObject,
-			uploadObject:    p.uploadObject,
+			upstream:          p.transport,
+			cache:             p.cache,
+			metrics:           p.metrics,
+			fillWaitTimeout:   p.cfg.Cache.FillWaitTimeout,
+			authorization:     p.authorization,
+			mutable:           p.mutable,
+			mutableShared:     p.cfg.Cache.MutableShared,
+			startRangeFetch:   p.startRangeFetch,
+			fetchPeer:         p.fetchPeer,
+			fetchObjectStore:  p.fetchObjectStore,
+			uploadObjectStore: p.uploadObjectStore,
 		},
 
 		// Retarget onto the upstream and strip proxy-revealing / hop-by-hop headers.

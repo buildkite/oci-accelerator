@@ -24,25 +24,25 @@ const maxHeaderBytes = 64 << 10
 
 // Proxy is an HTTP CONNECT forward proxy.
 type Proxy struct {
-	cfg           config.Config                                                // static proxy configuration supplied at construction
-	server        *http.Server                                                 // outer HTTP server accepting client CONNECT requests
-	configured    map[string]struct{}                                          // registries eligible for TLS interception and caching
-	signer        *ca.Authority                                                // certificate authority for signing intercepted TLS hosts
-	logger        *slog.Logger                                                 // structured logger for proxy events
-	transport     *http.Transport                                              // upstream transport. Shutdown closes its idle connections
-	cache         *cache.Store                                                 // object store owned by New's caller (nil disables caching)
-	fetchPeer     func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source, configured before serving
-	fetchObject   func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source tried after peers, configured before serving
-	uploadObject  func(cache.Metadata)                                         // optional non-blocking upload of committed fills, configured before serving
-	uploadStats   func() objectstore.UploadStats                               // upload counters reported with metrics
-	authorization *authorizationCache                                          // bounded, process-local approvals shared across connections
-	mutable       *mutableCache                                                // bounded, process-local mutable responses
-	destinations  map[string]struct{}                                          // registries plus redirect allowlist, exempt from the public-IP dial check
-	lookupNetIP   func(context.Context, string, string) ([]netip.Addr, error)  // DNS resolver hook, overridable in tests
-	dialIP        func(context.Context, string, string) (net.Conn, error)      // upstream dialer hook, overridable in tests
-	metrics       *metrics                                                     // request and cache counters
-	rangeContext  context.Context                                              // shutdown cancellation for range transfers
-	cancelRanges  context.CancelFunc                                           // cancels rangeContext, invoked by Shutdown
+	cfg               config.Config                                                // static proxy configuration supplied at construction
+	server            *http.Server                                                 // outer HTTP server accepting client CONNECT requests
+	configured        map[string]struct{}                                          // registries eligible for TLS interception and caching
+	signer            *ca.Authority                                                // certificate authority for signing intercepted TLS hosts
+	logger            *slog.Logger                                                 // structured logger for proxy events
+	transport         *http.Transport                                              // upstream transport. Shutdown closes its idle connections
+	cache             *cache.Store                                                 // local cache store owned by New's caller (nil disables caching)
+	fetchPeer         func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source, configured before serving
+	fetchObjectStore  func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source tried after peers, configured before serving
+	uploadObjectStore func(cache.Metadata)                                         // optional non-blocking upload of committed fills, configured before serving
+	uploadStats       func() objectstore.UploadStats                               // upload counters reported with metrics
+	authorization     *authorizationCache                                          // bounded, process-local approvals shared across connections
+	mutable           *mutableCache                                                // bounded, process-local mutable responses
+	destinations      map[string]struct{}                                          // registries plus redirect allowlist, exempt from the public-IP dial check
+	lookupNetIP       func(context.Context, string, string) ([]netip.Addr, error)  // DNS resolver hook, overridable in tests
+	dialIP            func(context.Context, string, string) (net.Conn, error)      // upstream dialer hook, overridable in tests
+	metrics           *metrics                                                     // request and cache counters
+	rangeContext      context.Context                                              // shutdown cancellation for range transfers
+	cancelRanges      context.CancelFunc                                           // cancels rangeContext, invoked by Shutdown
 
 	mu       sync.Mutex                // guards the mutable fields below
 	listener net.Listener              // active listener, nil before Serve or after shutdown
@@ -143,14 +143,14 @@ func (p *Proxy) SetPeerFetcher(fetch func(context.Context, cache.Metadata) (io.R
 // The fetcher has the same contract as the peer fetcher, and reports a missing
 // object with cache.ErrMiss.
 func (p *Proxy) SetObjectStoreFetcher(fetch func(context.Context, cache.Metadata) (io.ReadCloser, error)) {
-	p.fetchObject = fetch
+	p.fetchObjectStore = fetch
 }
 
 // SetObjectStoreUploader installs the S3 uploader. Configure it before serving
 // requests. upload must not block. It receives every committed fill whose body
 // didn't come from S3, and stats supplies the upload metrics.
 func (p *Proxy) SetObjectStoreUploader(upload func(cache.Metadata), stats func() objectstore.UploadStats) {
-	p.uploadObject = upload
+	p.uploadObjectStore = upload
 	p.uploadStats = stats
 }
 

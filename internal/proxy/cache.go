@@ -87,8 +87,8 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 
 	// Share each committed fill through the bucket, unless it came from there.
 	var committed func()
-	if body, ok := resp.Body.(*countedBody); t.uploadObject != nil && ok && body.source != objectStoreSource {
-		committed = func() { t.uploadObject(meta) }
+	if body, ok := resp.Body.(*countedBody); t.uploadObjectStore != nil && ok && body.source != objectStoreSource {
+		committed = func() { t.uploadObjectStore(meta) }
 	}
 
 	if fetch, _ := req.Context().Value(rangeFetchKey{}).(*rangeFetch); fetch != nil {
@@ -188,8 +188,8 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 		return nil
 	}
 
-	if t.fetchObject != nil {
-		body, err := t.fetchObject(ctx, meta)
+	if t.fetchObjectStore != nil {
+		body, err := t.fetchObjectStore(ctx, meta)
 		switch {
 		case err == nil:
 			stats.s3 = "hit"

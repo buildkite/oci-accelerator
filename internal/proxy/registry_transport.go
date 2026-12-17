@@ -20,17 +20,17 @@ import (
 // bypassed requests make one upstream round trip returned to the client
 // unchanged. Dependencies are explicit, never a Proxy reference.
 type registryTransport struct {
-	upstream        *http.Transport                            // shared DNS/dial/TLS/HTTP transport. Proxy owns its shutdown
-	cache           *cache.Store                               // object store owned by New's caller (nil disables caching)
-	metrics         *metrics                                   // request counters, including upstream connection attempts
-	fillWaitTimeout time.Duration                              // wait for another request's fill before one retry. Zero disables
-	authorization   *authorizationCache                        // local authorization grants (nil disables grant reuse)
-	mutable         *mutableCache                              // local short-lived responses and pending captures
-	mutableShared   bool                                       // repository-approved Bearer metadata sharing
-	startRangeFetch func(context.Context) (*rangeFetch, error) // registers a range fetch bounded by fill timeout and shutdown
-	fetchPeer       func(context.Context, cache.Metadata) (io.ReadCloser, error)
-	fetchObject     func(context.Context, cache.Metadata) (io.ReadCloser, error)
-	uploadObject    func(cache.Metadata)
+	upstream          *http.Transport                            // shared DNS/dial/TLS/HTTP transport. Proxy owns its shutdown
+	cache             *cache.Store                               // object store owned by New's caller (nil disables caching)
+	metrics           *metrics                                   // request counters, including upstream connection attempts
+	fillWaitTimeout   time.Duration                              // wait for another request's fill before one retry. Zero disables
+	authorization     *authorizationCache                        // local authorization grants (nil disables grant reuse)
+	mutable           *mutableCache                              // local short-lived responses and pending captures
+	mutableShared     bool                                       // repository-approved Bearer metadata sharing
+	startRangeFetch   func(context.Context) (*rangeFetch, error) // registers a range fetch bounded by fill timeout and shutdown
+	fetchPeer         func(context.Context, cache.Metadata) (io.ReadCloser, error)
+	fetchObjectStore  func(context.Context, cache.Metadata) (io.ReadCloser, error)
+	uploadObjectStore func(cache.Metadata)
 }
 
 func (t registryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
