@@ -1,0 +1,250 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/buildkite/oci-accelerator/internal/cache"
+)
+
+func TestObjectStoreFillRequiresOriginApprovalAndThenServesLocally(t *testing.T) {
+	const content = "authorized object store bytes"
+	var gets atomic.Int32
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		if r.Header.Get("Authorization") != "Bearer allowed" {
+			http.Error(w, "denied", http.StatusUnauthorized)
+			return
+		}
+		blobHeaders(w, content)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		// Neither S3 nor local hits may consume the origin body.
+		<-r.Context().Done()
+	}))
+	defer origin.Close()
+	p, client := cacheFixture(t, origin, 1<<20, nil)
+	objects := &remoteBodyStub{content: content}
+	p.SetObjectStoreFetcher(objects.fetch)
+
+	for i := 1; i <= 2; i++ {
+		resp, got := getBlob(t, client, origin.URL+blobURL(content), "Bearer allowed")
+		if resp.StatusCode != 200 || got != content {
+			t.Fatalf("delivery %d = %d %q", i, resp.StatusCode, got)
+		}
+		awaitNoActiveRequests(t, p)
+	}
+	resp, got := getBlob(t, client, origin.URL+blobURL(content), "Bearer denied")
+	if resp.StatusCode != 401 || got != "denied\n" {
+		t.Fatalf("denial = %d %q", resp.StatusCode, got)
+	}
+	awaitNoActiveRequests(t, p)
+
+	m := p.metrics.snapshot()
+	if gets.Load() != 3 || objects.requests.Load() != 1 || m.s3["hit"] != 1 || m.s3Bytes != uint64(len(content)) ||
+		m.servedEntries["s3"] != 1 || m.servedEntries["cache"] != 1 || m.upstreamBytes != uint64(len("denied\n")) || p.cache.Stats().Entries != 1 {
+		t.Fatalf("origin=%d s3=%d metrics=%+v store=%+v", gets.Load(), objects.requests.Load(), m, p.cache.Stats())
+	}
+}
+
+func TestObjectStoreMissOrFailureUsesApprovedOriginBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, outcome string
+		err           error
+	}{
+		{name: "missing", outcome: "miss", err: cache.ErrMiss},
+		{name: "unavailable", outcome: "unavailable", err: errors.New("object store unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const content = "origin fallback bytes"
+			var gets atomic.Int32
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gets.Add(1)
+				blobHeaders(w, content)
+				io.WriteString(w, content)
+			}))
+			defer origin.Close()
+			p, client := cacheFixture(t, origin, 1<<20, nil)
+			objects := &remoteBodyStub{err: tc.err}
+			p.SetObjectStoreFetcher(objects.fetch)
+
+			resp, got := getBlob(t, client, origin.URL+blobURL(content), "Bearer allowed")
+			awaitNoActiveRequests(t, p)
+			m := p.metrics.snapshot()
+			if resp.StatusCode != 200 || got != content || gets.Load() != 1 || objects.requests.Load() != 1 ||
+				m.s3[tc.outcome] != 1 || m.s3Bytes != 0 || m.servedEntries["origin"] != 1 || p.cache.Stats().Entries != 1 {
+				t.Fatalf("response=%d %q origin=%d s3=%d metrics=%+v", resp.StatusCode, got, gets.Load(), objects.requests.Load(), m)
+			}
+		})
+	}
+}
+
+func TestObjectStoreIsTriedOnlyWhenNoPeerServes(t *testing.T) {
+	for _, peerServes := range []bool{true, false} {
+		t.Run(map[bool]string{true: "peer hit", false: "peer unavailable"}[peerServes], func(t *testing.T) {
+			const content = "bytes held by peer and bucket"
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				blobHeaders(w, content)
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer origin.Close()
+			p, client := cacheFixture(t, origin, 1<<20, nil)
+			peer := &remoteBodyStub{content: content}
+			if !peerServes {
+				peer.err = errors.New("no live hint")
+			}
+			objects := &remoteBodyStub{content: content}
+			p.SetPeerFetcher(peer.fetch)
+			p.SetObjectStoreFetcher(objects.fetch)
+
+			resp, got := getBlob(t, client, origin.URL+blobURL(content), "Bearer allowed")
+			awaitNoActiveRequests(t, p)
+			m := p.metrics.snapshot()
+			wantSource, wantObjects := "peer", int32(0)
+			if !peerServes {
+				wantSource, wantObjects = "s3", 1
+			}
+			wantPeerOutcome := map[bool]string{true: "hit", false: "unavailable"}[peerServes]
+			if resp.StatusCode != 200 || got != content || peer.requests.Load() != 1 || objects.requests.Load() != wantObjects || m.servedEntries[wantSource] != 1 || m.peers[wantPeerOutcome] != 1 {
+				t.Fatalf("response=%d %q peer=%d s3=%d metrics=%+v", resp.StatusCode, got, peer.requests.Load(), objects.requests.Load(), m)
+			}
+		})
+	}
+}
+
+// S3 objects are named by digest alone, so a repository grant must never reach
+// them without upstream approval of the exact request.
+func TestRepositoryGrantStillAuthorizesObjectStoreMissUpstream(t *testing.T) {
+	const seed = "local approval"
+	const content = "only stored in the bucket"
+	var gets atomic.Int32
+	var denied atomic.Bool
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		if denied.Load() {
+			http.Error(w, "denied", http.StatusNotFound)
+			return
+		}
+		body := content
+		if r.URL.Path == blobURL(seed) {
+			body = seed
+		}
+		blobHeaders(w, body)
+		io.WriteString(w, body)
+	}))
+	defer origin.Close()
+	p, client := cacheFixture(t, origin, 1<<20, nil)
+	p.authorization = newAuthorizationCache(time.Minute, time.Minute, 100)
+	resp, body := getBlob(t, client, origin.URL+blobURL(seed), "Bearer reader")
+	if resp.StatusCode != 200 || body != seed {
+		t.Fatalf("initial approval = %d %q", resp.StatusCode, body)
+	}
+
+	objects := &remoteBodyStub{content: content}
+	p.SetObjectStoreFetcher(objects.fetch)
+	denied.Store(true)
+	// The repository grant is live: a local hit needs no upstream request.
+	resp, body = getBlob(t, client, origin.URL+blobURL(seed), "Bearer reader")
+	if resp.StatusCode != 200 || body != seed || gets.Load() != 1 {
+		t.Fatalf("grant hit = %d %q, origin=%d", resp.StatusCode, body, gets.Load())
+	}
+
+	// The live grant covers this repository, but the digest isn't cached
+	// locally. Upstream must still be asked, and its denial must win.
+	resp, body = getBlob(t, client, origin.URL+blobURL(content), "Bearer reader")
+	if resp.StatusCode != 404 || body != "denied\n" || gets.Load() != 2 || objects.requests.Load() != 0 {
+		t.Fatalf("grant miss = %d %q, origin=%d s3=%d", resp.StatusCode, body, gets.Load(), objects.requests.Load())
+	}
+
+	denied.Store(false)
+	resp, body = getBlob(t, client, origin.URL+blobURL(content), "Bearer reader")
+	if resp.StatusCode != 200 || body != content || gets.Load() != 3 || objects.requests.Load() != 1 {
+		t.Fatalf("approved miss = %d %q, origin=%d s3=%d", resp.StatusCode, body, gets.Load(), objects.requests.Load())
+	}
+	awaitNoActiveRequests(t, p)
+
+	// A grant whose local entry is found but can't be read must also go
+	// upstream rather than fall back to the bucket.
+	request, _ := http.NewRequest(http.MethodGet, origin.URL+blobURL(content), nil)
+	meta, ok := objectMetadata(request, &http.Response{StatusCode: 200, ContentLength: int64(len(content)), Header: http.Header{"Content-Type": {"application/octet-stream"}}})
+	if !ok {
+		t.Fatal("content is not cacheable")
+	}
+	if err := os.Remove(filepath.Join(p.cfg.Cache.Dir, meta.Key, "body")); err != nil {
+		t.Fatal(err)
+	}
+	denied.Store(true)
+	resp, body = getBlob(t, client, origin.URL+blobURL(content), "Bearer reader")
+	if resp.StatusCode != 404 || body != "denied\n" || gets.Load() != 4 || objects.requests.Load() != 1 {
+		t.Fatalf("unreadable grant entry = %d %q, origin=%d s3=%d", resp.StatusCode, body, gets.Load(), objects.requests.Load())
+	}
+}
+
+func TestObjectStoreRangeFillCountsObjectStoreBytes(t *testing.T) {
+	const content = "0123456789abcdef"
+	var gets atomic.Int32
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		blobHeaders(w, content)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer origin.Close()
+	p, client := cacheFixture(t, origin, 1<<20, nil)
+	objects := &remoteBodyStub{content: content}
+	p.SetObjectStoreFetcher(objects.fetch)
+
+	resp, got := requestRange(t, client, origin.URL+blobURL(content), "range", "bytes=1-3")
+	if resp.StatusCode != http.StatusPartialContent || got != "123" {
+		t.Fatalf("cold range = %d %q", resp.StatusCode, got)
+	}
+	waitForFills(t, p, 0)
+	shutdown(t, p)
+
+	// The detached fill reports the bytes it read from S3 when it finishes.
+	m := p.metrics.snapshot()
+	if gets.Load() != 1 || objects.requests.Load() != 1 || m.s3Bytes != uint64(len(content)) || m.upstreamBytes != 0 || p.cache.Stats().Entries != 1 {
+		t.Fatalf("origin=%d s3=%d metrics=%+v store=%+v", gets.Load(), objects.requests.Load(), m, p.cache.Stats())
+	}
+}
+
+func TestRemoteBodyDoesNotBlameObjectStoreForCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stats := &requestStats{}
+	tr := registryTransport{fetchObject: func(ctx context.Context, _ cache.Metadata) (io.ReadCloser, error) {
+		return nil, ctx.Err()
+	}}
+
+	if body := tr.remoteBody(ctx, cache.Metadata{}, stats); body != nil || stats.s3 != "" {
+		t.Fatalf("canceled fetch = %v, outcome %q", body, stats.s3)
+	}
+}
+
+// remoteBodyStub serves content through the shared body verifier, or fails
+// with err. It stands in for a peer or the S3 client.
+type remoteBodyStub struct {
+	content  string
+	err      error
+	requests atomic.Int32
+}
+
+func (s *remoteBodyStub) fetch(ctx context.Context, meta cache.Metadata) (io.ReadCloser, error) {
+	s.requests.Add(1)
+	if s.err != nil {
+		return nil, s.err
+	}
+	return cache.VerifyBody(ctx, io.NopCloser(strings.NewReader(s.content)), meta, nil), nil
+}

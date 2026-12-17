@@ -35,6 +35,13 @@ holding it can impersonate registries and peers
 The CA download is unauthenticated, so verify its fingerprint through a trusted
 channel before installing it ([details](#trust-the-ca)).
 
+### Object storage bucket
+
+If you enable [object storage](#object-storage), anyone who can read the bucket
+gets every cached layer, including layers of private images. Anyone who can
+write to it is trusted like a fleet member. Restrict bucket access as you would
+`ca.key` ([details](how-it-works.md#what-the-bucket-can-and-cant-do)).
+
 ### Upstream TLS and credentials
 
 Upstream TLS is always verified using the proxy process's system trust store.
@@ -581,6 +588,7 @@ fields:
 | `upstream_get_attempts` | Upstream GET connection-acquisition attempts for this request, including redirects, transport retries, and failures before sending. Not an AWS API count. HEAD and writes report zero even when forwarded |
 | `upstream_body_bytes` | Bytes read from the upstream body, excluding transport read-ahead and detached fills. Not a wire measurement |
 | `peer`, `peer_body_bytes` | Peer source selection (`hit` or `unavailable`) and bytes read from the peer body |
+| `s3`, `s3_body_bytes` | S3 source selection (`hit`, `miss`, or `unavailable`) and bytes read from the S3 body, excluding detached fills. Empty when S3 wasn't tried or the client went away |
 
 A `cache=hit` can still have upstream GET attempts for authorization. Use
 `upstream_get_attempts` to distinguish these deliveries from hits that reuse
@@ -930,6 +938,72 @@ These logs include the peer address but never raw network errors or
 credentials. A peer listener failure stops the process rather than leaving
 peering silently unavailable.
 
+## Object storage
+
+Object storage lets instances read cached content from a shared S3 bucket on a
+miss, after upstream approval and after peers. It works with or without
+peering. See [how it works](how-it-works.md#object-storage) for the request
+flow and why objects are safe to share.
+
+### Set up S3
+
+Create a private bucket with S3 Block Public Access and encryption at rest
+turned on. Then add these settings to your existing configuration:
+
+```sh
+OCI_ACCELERATOR_S3_BUCKET=ci-image-cache
+OCI_ACCELERATOR_S3_PREFIX=oci-accelerator
+```
+
+- Credentials and region come only from the standard AWS configuration, such
+  as `AWS_REGION` with an EC2 instance role, an ECS task role, EKS Pod Identity,
+  or IRSA. There are no proxy settings for credentials.
+- Startup fails if no region resolves. The region isn't read from instance
+  metadata, so set `AWS_REGION` on EC2 too. `--check` doesn't load AWS
+  configuration, so it can't catch this.
+- `AWS_ENDPOINT_URL` and endpoints in AWS config files are ignored. Use
+  `OCI_ACCELERATOR_S3_ENDPOINT` for an S3-compatible store, such as MinIO, and
+  set `OCI_ACCELERATOR_S3_PATH_STYLE=true` if it needs path-style addressing.
+- The endpoint must use HTTPS. For a store with a private CA, add the CA to the
+  proxy's system trust store, or point `SSL_CERT_FILE` at a bundle that
+  includes it. Verification can't be turned off.
+
+To disable S3, clear the bucket and the other S3 settings.
+
+### Grant bucket access
+
+Give the proxy's role read access to objects under the prefix, and permission
+to list the bucket. Without `s3:ListBucket`, S3 answers `403` instead of `404`
+for missing objects, so every miss counts as `unavailable` in
+`oci_accelerator_s3_fetches_total`. See AWS's
+[GetObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+Listing covers every key in the bucket, so use a bucket dedicated to the cache.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::ci-image-cache/oci-accelerator/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::ci-image-cache"
+    }
+  ]
+}
+```
+
+### Expire old objects
+
+The proxy never deletes objects. Add an S3 lifecycle rule that expires objects
+under the prefix after a number of days that suits your storage budget. S3
+expires objects by age, not by last use, so a popular layer must be stored again
+after it expires.
+
 ## Configuration
 
 Configuration comes from three sources, each overriding the one before:
@@ -959,6 +1033,8 @@ string is an explicit value:
 - Empty `OCI_ACCELERATOR_PEER_ADVERTISE` and `OCI_ACCELERATOR_PEER_STATE_DIR`
   are valid only while peering is disabled. Empty `OCI_ACCELERATOR_PEER_SEEDS`
   is always valid.
+- Empty `OCI_ACCELERATOR_S3_BUCKET` disables object storage, and the S3 prefix
+  and endpoint must then also be empty, with path style `false`.
 - Any other empty value fails validation, including the required registries
   and paths.
 
@@ -1099,6 +1175,8 @@ responses affect an existing grant.
 | Pulls work but no request records show the registry | The registry is missing from `OCI_ACCELERATOR_REGISTRIES` (the port must match), listed in `no-proxy`, or Docker wasn't restarted. Fix the registry list or [Docker's proxy configuration](#point-docker-at-the-proxy) |
 | Revoked access, a moved tag, or a deleted image still appears briefly | A live [grant](#authorization-grants) or [mutable response](#mutable-response-cache) is still in use. Wait for expiry, or turn off reuse ([authorization of cached content](#authorization-of-cached-content), [stale mutable metadata](#stale-mutable-metadata)) |
 | The first pull from cache after a restart is slow | Each body is rehashed on first use. This is expected, and later hits skip the rehash |
+| Startup fails with `S3 startup failed` | No AWS region resolved, or the AWS configuration couldn't load, for example because `AWS_PROFILE` names a missing profile. Set `AWS_REGION` and check the AWS config files ([set up S3](#set-up-s3)) |
+| `oci_accelerator_s3_fetches_total{outcome="unavailable"}` keeps rising | The bucket is unreachable, the bucket name is wrong, or the role lacks `s3:GetObject` or `s3:ListBucket` ([grant bucket access](#grant-bucket-access)) |
 | Peers don't form a fleet, or peer warnings appear in logs | Usually an unreachable advertised address, NAT, or a node ID collision. Check `OCI_ACCELERATOR_PEER_ADVERTISE` and [limits and state](#limits-and-state), including its log message table |
 | `.ca-init-*` directories in the CA parent | A crash or SIGKILL interrupted CA initialization. [Clean up staging directories](#clean-up-staging-directories) |
 | Compose warns about existing volumes | The volumes were created by `docker run`. This is expected. Run only one proxy against them |
@@ -1110,6 +1188,9 @@ responses affect an existing grant.
 - Peering tries one provider per miss, with no shared filesystem, coordinated
   eviction, or prefetch. After a peer stream is accepted, a failure can't
   switch to origin, so the client must retry.
+- After an S3 stream is accepted, a failure can't switch to origin either.
+- Instances read from S3 but don't upload to it, so something else must put
+  objects in the bucket.
 - No Kubernetes manifests are provided.
 - See the [testing guide](testing.md#current-limitations) for what the tests
   don't cover.

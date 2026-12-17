@@ -7,17 +7,30 @@ import (
 	"github.com/buildkite/oci-accelerator/internal/cache"
 )
 
+// countedBody meters the bytes read from one body source.
 type countedBody struct {
 	io.ReadCloser
-	stats *requestStats
-	peer  bool
+	stats  *requestStats
+	source bodySource
 }
+
+// bodySource identifies where a response body came from.
+type bodySource int
+
+const (
+	originSource bodySource = iota
+	peerSource
+	objectStoreSource
+)
 
 func (b *countedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if b.peer {
+	switch b.source {
+	case peerSource:
 		b.stats.peerBytes += int64(n)
-	} else {
+	case objectStoreSource:
+		b.stats.s3Bytes += int64(n)
+	default:
 		b.stats.upstreamBytes += int64(n)
 	}
 	return n, err

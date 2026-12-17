@@ -22,6 +22,7 @@ import (
 var (
 	errUnavailable = errors.New("object store unavailable")
 	errNoRegion    = errors.New("object store needs an AWS region, such as AWS_REGION")
+	errAWSConfig   = errors.New("object store couldn't load the AWS configuration")
 )
 
 // headerTimeout bounds how long an approved origin stream waits, unread, for
@@ -48,11 +49,12 @@ type Store struct {
 }
 
 // Open loads the AWS SDK's default configuration and returns a Store. It fails
-// when no region resolves, rather than guessing one.
+// when no region resolves, rather than guessing one. Errors omit the SDK's
+// cause, which can name local configuration files.
 func Open(ctx context.Context, cfg Config) (*Store, error) {
 	awsConfig, err := awsconfig.LoadDefaultConfig(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("object store configuration failed: %w", err)
+		return nil, errAWSConfig
 	}
 	if awsConfig.Region == "" {
 		return nil, errNoRegion

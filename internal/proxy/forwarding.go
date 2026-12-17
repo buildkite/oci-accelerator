@@ -35,6 +35,7 @@ func (p *Proxy) interceptHandler(target hostport.HostPort) http.Handler {
 			mutableShared:   p.cfg.Cache.MutableShared,
 			startRangeFetch: p.startRangeFetch,
 			fetchPeer:       p.fetchPeer,
+			fetchObject:     p.fetchObject,
 		},
 
 		// Retarget onto the upstream and strip proxy-revealing / hop-by-hop headers.
@@ -136,7 +137,7 @@ func (p *Proxy) interceptHandler(target hostport.HostPort) http.Handler {
 			}
 			p.metrics.finish(stats, outcome, mw.status, time.Since(started), mw.bytes)
 			p.logger.Info("registry request", "client_ip", clientIP, "method", r.Method, "registry", target.String(), "url", requestLogURL(target, r), "status", mw.status, "duration", time.Since(started), "bytes", mw.bytes, "outcome", outcome,
-				"cache", stats.cache, "fill", stats.fill, "admission", stats.admission, "wait", stats.wait, "fallback", stats.fallback, "reject", stats.reject, "peer", stats.peer, "peer_body_bytes", stats.peerBytes, "upstream_body_bytes", stats.upstreamBytes, "upstream_get_attempts", stats.upstreamGetAttempts)
+				"cache", stats.cache, "fill", stats.fill, "admission", stats.admission, "wait", stats.wait, "fallback", stats.fallback, "reject", stats.reject, "peer", stats.peer, "peer_body_bytes", stats.peerBytes, "s3", stats.s3, "s3_body_bytes", stats.s3Bytes, "upstream_body_bytes", stats.upstreamBytes, "upstream_get_attempts", stats.upstreamGetAttempts)
 		}()
 
 		// Forward to the reverse proxy only if the request passes the intercept contract.

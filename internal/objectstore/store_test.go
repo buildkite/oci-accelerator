@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -191,6 +192,13 @@ func TestOpenRequiresARegion(t *testing.T) {
 	t.Setenv("AWS_REGION", "us-west-2")
 	if _, err := Open(context.Background(), cfg); err != nil {
 		t.Fatalf("Open with AWS_REGION = %v", err)
+	}
+
+	// A configuration error must not repeat the SDK's cause, which can name
+	// local files.
+	t.Setenv("AWS_PROFILE", "missing")
+	if _, err := Open(context.Background(), cfg); !errors.Is(err, errAWSConfig) || strings.Contains(err.Error(), os.Getenv("AWS_CONFIG_FILE")) {
+		t.Fatalf("Open with a missing profile = %v", err)
 	}
 }
 

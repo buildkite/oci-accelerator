@@ -41,6 +41,7 @@ type Config struct {
 	CADir                 string
 	Cache                 Cache
 	Peer                  Peer
+	ObjectStore           ObjectStore
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
 	ResponseHeaderTimeout time.Duration
@@ -77,6 +78,15 @@ type Peer struct {
 	HintFullRefreshInterval time.Duration
 }
 
+// ObjectStore locates the S3 bucket that shares cache entries. An empty
+// Bucket disables it.
+type ObjectStore struct {
+	Bucket    string
+	Prefix    string
+	Endpoint  string
+	PathStyle bool
+}
+
 type rawConfig struct {
 	Listen                string
 	MetricsListen         string
@@ -86,6 +96,7 @@ type rawConfig struct {
 	CADir                 string
 	Cache                 Cache
 	Peer                  Peer
+	ObjectStore           ObjectStore
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
 	ResponseHeaderTimeout time.Duration

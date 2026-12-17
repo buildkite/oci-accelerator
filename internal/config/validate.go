@@ -42,6 +42,10 @@ func validate(raw rawConfig) (Config, error) {
 		return Config{}, err
 	}
 
+	if err := validateObjectStore(raw.ObjectStore); err != nil {
+		return Config{}, err
+	}
+
 	for _, limit := range []struct {
 		setting string
 		value   int64
@@ -143,6 +147,7 @@ func validate(raw rawConfig) (Config, error) {
 		CADir:                 caDir,
 		Cache:                 raw.Cache,
 		Peer:                  peerConfig,
+		ObjectStore:           raw.ObjectStore,
 		DialTimeout:           raw.DialTimeout,
 		TLSHandshakeTimeout:   raw.TLSHandshakeTimeout,
 		ResponseHeaderTimeout: raw.ResponseHeaderTimeout,

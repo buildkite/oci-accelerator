@@ -37,6 +37,18 @@ The container [image](deployment.md#image) overrides some of these defaults.
 | `OCI_ACCELERATOR_PEER_HINT_REFRESH_INTERVAL` | `1m` | At least `1s`. Poll delay after each attempt completes, with ±20% jitter |
 | `OCI_ACCELERATOR_PEER_HINT_FULL_REFRESH_INTERVAL` | `1h` | At least `1s`. Full-scan interval from successful full-scan completion, with ±20% jitter |
 
+## Object storage
+
+These settings locate the bucket. Credentials and region come from the standard
+AWS configuration, such as `AWS_REGION` ([set up S3](deployment.md#set-up-s3)).
+
+| Environment variable | Default | Notes |
+| --- | --- | --- |
+| `OCI_ACCELERATOR_S3_BUCKET` | Disabled | S3 bucket name. Setting it enables object storage |
+| `OCI_ACCELERATOR_S3_PREFIX` | Empty | Object name prefix, without leading or trailing slashes or empty segments. At most 952 bytes |
+| `OCI_ACCELERATOR_S3_ENDPOINT` | Empty | `https://` URL of an S3-compatible store, with no path. Empty uses AWS |
+| `OCI_ACCELERATOR_S3_PATH_STYLE` | `false` | Address objects as `https://host/bucket/key` |
+
 ## Metrics
 
 | Environment variable | Default | Notes |
@@ -57,7 +69,7 @@ The container [image](deployment.md#image) overrides some of these defaults.
 | `OCI_ACCELERATOR_CACHE_MAX_BYTES` | 32 GiB | Includes body, metadata, and fill reservations |
 | `OCI_ACCELERATOR_CACHE_MAX_ENTRIES` | 100000 | Entry slots, including fills and pending cleanup |
 | `OCI_ACCELERATOR_CACHE_MAX_FILLS` | 16 | Concurrent storage writers. Excess misses stream uncached |
-| `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` | `10m` | Bounds ranged fetches from request start and peer transfers. Ends ordinary full-GET cache admission |
+| `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` | `10m` | Bounds ranged fetches from request start, and peer and S3 transfers. Ends ordinary full-GET cache admission |
 | `OCI_ACCELERATOR_CACHE_FILL_WAIT_TIMEOUT` | `1s` | Wait for an existing immutable fill or mutable capture. `0s` disables waiting, not caching |
 
 ## Mutable cache
@@ -91,9 +103,11 @@ The container [image](deployment.md#image) overrides some of these defaults.
 
 - `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` is a total deadline that doesn't reset
   on progress. It bounds blob range requests from before the first upstream
-  GET, including their background fills, and peer downloads, including headers
-  and body. It applies whether or not the body is cached. A serving peer
-  applies its own fill timeout to its side of the transfer.
+  GET, including their background fills, and peer and S3 downloads, including
+  headers and body. It applies whether or not the body is cached. A serving
+  peer applies its own fill timeout to its side of the transfer.
+- S3 response headers have a fixed two-second limit, after which the request
+  falls back to the approved origin stream.
 - All other transfers, including cached deliveries and uploads, have only
   idle-I/O deadlines (`OCI_ACCELERATOR_IDLE_TIMEOUT`), with no total time
   limit.

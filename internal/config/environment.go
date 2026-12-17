@@ -22,6 +22,11 @@ func environmentSettings(raw *rawConfig) []envconfig.Setting {
 		{Name: "PEER_HINT_REFRESH_INTERVAL", Target: &raw.Peer.HintRefreshInterval},
 		{Name: "PEER_HINT_FULL_REFRESH_INTERVAL", Target: &raw.Peer.HintFullRefreshInterval},
 
+		{Name: "S3_BUCKET", Target: &raw.ObjectStore.Bucket},
+		{Name: "S3_PREFIX", Target: &raw.ObjectStore.Prefix},
+		{Name: "S3_ENDPOINT", Target: &raw.ObjectStore.Endpoint},
+		{Name: "S3_PATH_STYLE", Target: &raw.ObjectStore.PathStyle},
+
 		{Name: "CACHE_MAX_BYTES", Target: &raw.Cache.MaxBytes},
 		{Name: "CACHE_MAX_FILLS", Target: &raw.Cache.MaxFills},
 		{Name: "CACHE_MAX_ENTRIES", Target: &raw.Cache.MaxEntries},

@@ -60,6 +60,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen fu
 		return fmt.Errorf("CA startup failed: %w", err)
 	}
 
+	// Open the bucket before binding listeners, so bad AWS configuration
+	// stops startup before this instance serves or joins a fleet.
+	objects, err := openObjectStore(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
 	store, closeStore, err := openCacheStore(cfg, logger)
 	if err != nil {
 		return err
@@ -91,6 +98,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, listen fu
 		defer func() { runErr = errors.Join(runErr, service.close()) }()
 		p.SetPeerFetcher(service.fetch)
 		peeringDone = service.done
+	}
+
+	if objects != nil {
+		p.SetObjectStoreFetcher(objects.Fetch)
 	}
 
 	logger.Info("proxy ready", "version", ociaccelerator.Version(), "listen", listener.Addr().String(), "ca_certificate", signer.CertificatePath(), "ca_sha256", signer.Fingerprint())

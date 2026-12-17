@@ -31,6 +31,7 @@ type Proxy struct {
 	transport     *http.Transport                                              // upstream transport. Shutdown closes its idle connections
 	cache         *cache.Store                                                 // object store owned by New's caller (nil disables caching)
 	fetchPeer     func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source, configured before serving
+	fetchObject   func(context.Context, cache.Metadata) (io.ReadCloser, error) // optional body source tried after peers, configured before serving
 	authorization *authorizationCache                                          // bounded, process-local approvals shared across connections
 	mutable       *mutableCache                                                // bounded, process-local mutable responses
 	destinations  map[string]struct{}                                          // registries plus redirect allowlist, exempt from the public-IP dial check
@@ -132,6 +133,14 @@ func New(cfg config.Config, signer *ca.Authority, logger *slog.Logger, store *ca
 // verify received bytes, and return a body owned by the proxy on success.
 func (p *Proxy) SetPeerFetcher(fetch func(context.Context, cache.Metadata) (io.ReadCloser, error)) {
 	p.fetchPeer = fetch
+}
+
+// SetObjectStoreFetcher installs the optional S3 body source, tried when no
+// peer serves an authorized cache miss. Configure it before serving requests.
+// The fetcher has the same contract as the peer fetcher, and reports a missing
+// object with cache.ErrMiss.
+func (p *Proxy) SetObjectStoreFetcher(fetch func(context.Context, cache.Metadata) (io.ReadCloser, error)) {
+	p.fetchObject = fetch
 }
 
 // Serve accepts CONNECT requests and public CA downloads from listener until

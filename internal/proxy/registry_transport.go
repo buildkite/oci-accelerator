@@ -29,6 +29,7 @@ type registryTransport struct {
 	mutableShared   bool                                       // repository-approved Bearer metadata sharing
 	startRangeFetch func(context.Context) (*rangeFetch, error) // registers a range fetch bounded by fill timeout and shutdown
 	fetchPeer       func(context.Context, cache.Metadata) (io.ReadCloser, error)
+	fetchObject     func(context.Context, cache.Metadata) (io.ReadCloser, error)
 }
 
 func (t registryTransport) RoundTrip(req *http.Request) (*http.Response, error) {

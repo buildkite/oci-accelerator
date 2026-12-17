@@ -25,15 +25,15 @@ when each request completes.
 | Metric | Type | Description |
 | --- | --- | --- |
 | `cache_total{outcome}` | counter | Cache lookups, by `hit`, `wait_hit`, `miss`, or `bypass` |
-| `served_bytes_total{source}` | counter | Image content bytes sent to clients, by `cache`, `origin`, or `peer`. See [cache delivery ratios](#cache-delivery-ratios) |
-| `served_entries_total{source}` | counter | Completed image content deliveries, by `cache`, `origin`, or `peer` |
+| `served_bytes_total{source}` | counter | Image content bytes sent to clients, by `cache`, `origin`, `peer`, or `s3`. See [cache delivery ratios](#cache-delivery-ratios) |
+| `served_entries_total{source}` | counter | Completed image content deliveries, by `cache`, `origin`, `peer`, or `s3` |
 | `downstream_bytes_total` | counter | Response body bytes sent to clients |
 
 ### Cache delivery ratios
 
 `served_bytes_total` and `served_entries_total` measure how much
 digest-addressed content clients received from the local cache, the upstream
-registry, or a peer.
+registry, a peer, or S3.
 
 - **Scope.** Only `200` responses to query-free `GET`s for a full, unescaped
   SHA-256 blob or manifest digest, without `Range` or `If-*` headers. Errors,
@@ -45,11 +45,11 @@ registry, or a peer.
 - **Source** is where the body came from. `cache` covers ordinary hits, grant
   hits, and responses served after waiting for another request's fill.
   `origin` covers cold fills and responses that bypassed storage because of
-  `no-store`, capacity, or unsupported metadata. `peer` covers accepted peer
-  streams, even when storage admission fails. Upstream authorization GETs don't
-  affect attribution.
-- The `cache` and `origin` series start at zero, and `peer` appears on first
-  delivery. They measure application deliveries, not wire bandwidth or
+  `no-store`, capacity, or unsupported metadata. `peer` and `s3` cover accepted
+  peer and S3 streams, even when storage admission fails. Upstream
+  authorization GETs don't affect attribution.
+- The `cache` and `origin` series start at zero, and `peer` and `s3` appear on
+  first delivery. They measure application deliveries, not wire bandwidth or
   bandwidth savings.
 
 This query shows the cache's share of delivered bytes over five minutes, across
@@ -75,8 +75,8 @@ and on () (sum(rate(oci_accelerator_served_entries_total[5m])) > 0)
 ```
 
 For the origin percentage, replace `source="cache"` with `source="origin"`, and
-use `source="peer"` for the peer percentage. Subtracting the cache percentage
-from 100 combines origin and peer delivery.
+use `source="peer"` or `source="s3"` for the peer or S3 percentage. Subtracting
+the cache percentage from 100 combines origin, peer, and S3 delivery.
 
 ## Upstream
 
@@ -117,6 +117,13 @@ from 100 combines origin and peer delivery.
 | --- | --- | --- |
 | `peer_fetches_total{outcome}` | counter | Peer source selections, by `hit` or `unavailable`. `unavailable` covers no live hint, full outbound capacity, and failed requests. `hit` means headers were accepted, not that the stream completed or verified |
 | `peer_body_bytes_total` | counter | Response body bytes read from peers. For a detached range fill, it updates when the fill finishes |
+
+## Object storage
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `s3_fetches_total{outcome}` | counter | S3 lookups when no peer served the object, by `hit`, `miss`, or `unavailable`. `miss` is a missing object. `unavailable` covers errors, including `403`, and the [header time limit](settings.md#timeout-behavior). A client that disconnects first records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
+| `s3_body_bytes_total` | counter | Response body bytes read from S3. For a detached range fill, it updates when the fill finishes |
 
 ## Runtime
 

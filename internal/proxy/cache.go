@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -62,7 +63,8 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		return resp, false, nil
 	}
 
-	// Begin a new fill. If admission is refused, bypass and record why.
+	// Begin a new fill. If admission is refused, record why and still try
+	// remote bytes below, streaming them without storing.
 	fill, err := t.cache.Begin(meta)
 	if err != nil {
 		stats.fill = "bypass"
@@ -72,17 +74,12 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		}
 	}
 
-	// Hints change only the body source, never origin approval or headers.
-	// Admit the fill first so concurrent requests can coalesce while peer
-	// headers arrive. Even an object that cannot be stored can use peer bytes.
-	if t.fetchPeer != nil {
-		if body, err := t.fetchPeer(req.Context(), meta); err == nil {
-			resp.Body.Close()
-			resp.Body = &countedBody{ReadCloser: body, stats: stats, peer: true}
-			stats.peer = "hit"
-		} else {
-			stats.peer = "unavailable"
-		}
+	// Remote sources change only the body, never origin approval or headers.
+	// Admit the fill first so concurrent requests can coalesce while remote
+	// headers arrive. Even an object that cannot be stored can use remote bytes.
+	if body := t.remoteBody(req.Context(), meta, stats); body != nil {
+		resp.Body.Close()
+		resp.Body = body
 	}
 	if fill == nil {
 		return resp, false, nil
@@ -167,4 +164,37 @@ func (t registryTransport) waitForFill(ctx context.Context, resp *http.Response,
 	// No cached body materialized, so signal the caller to retry with a fresh GET.
 	stats.fallback = "retry"
 	return nil, true, nil
+}
+
+// remoteBody tries a peer, then the object store, after upstream approved
+// this request. It returns the first accepted body, or nil when the approved
+// origin body should be used. Neither source runs on the grant path, because
+// the object store names objects by digest alone.
+func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, stats *requestStats) io.ReadCloser {
+	if t.fetchPeer != nil {
+		if body, err := t.fetchPeer(ctx, meta); err == nil {
+			stats.peer = "hit"
+			return &countedBody{ReadCloser: body, stats: stats, source: peerSource}
+		}
+		stats.peer = "unavailable"
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	if t.fetchObject != nil {
+		body, err := t.fetchObject(ctx, meta)
+		switch {
+		case err == nil:
+			stats.s3 = "hit"
+			return &countedBody{ReadCloser: body, stats: stats, source: objectStoreSource}
+		case ctx.Err() != nil:
+			// A client that went away says nothing about the bucket's health.
+		case errors.Is(err, cache.ErrMiss):
+			stats.s3 = "miss"
+		default:
+			stats.s3 = "unavailable"
+		}
+	}
+	return nil
 }
