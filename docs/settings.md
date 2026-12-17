@@ -101,11 +101,14 @@ AWS configuration, such as `AWS_REGION`. See
 
 - `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` is a total deadline that doesn't reset on
   progress. It bounds blob range requests from before the first upstream GET,
-  including their background fills, peer and S3 downloads, including headers and
-  body, and S3 uploads. It applies whether or not the body is cached. A serving
-  peer applies its own fill timeout to its side of the transfer.
-- S3 response headers have a fixed two-second limit. A read then falls back to
-  the approved origin stream, and an upload's existence check counts as failed.
+  including their background fills. It also bounds peer and S3 downloads
+  (headers and body) even when the proxy can't cache them. A serving peer
+  applies its own fill timeout to its side of the transfer.
+- S3 GET headers must arrive within two seconds or the proxy falls back to the
+  approved origin stream. That time counts toward the GET's fill timeout.
+- Before an upload, the S3 HEAD request has its own two-second deadline. If it
+  times out, the upload fails without a PUT. A PUT gets a fresh fill timeout
+  with no separate two-second limit on its response headers.
 - All other transfers, including cached deliveries and Docker pushes, have only
   idle-I/O deadlines (`OCI_ACCELERATOR_IDLE_TIMEOUT`), with no total time
   limit.

@@ -943,9 +943,9 @@ peering silently unavailable.
 
 Object storage lets instances share cached content through an S3 bucket. Each
 instance uploads what it caches, and reads from the bucket on a miss after
-upstream approval and after peers. It works with or without peering. See [how it
-works](how-it-works.md#object-storage) for the request flow and why objects are
-safe to share.
+upstream approval and after peers. It works with or without peering. Before
+you share a prefix, check
+[which registries to trust](how-it-works.md#objects-are-named-by-digest).
 
 ### Set up S3
 
@@ -999,8 +999,9 @@ of AWS.
   metadata, so set `AWS_REGION` on EC2 too. `--check` doesn't load AWS
   configuration, so it can't catch this. Cloudflare documents `auto` as the
   [R2 region](https://developers.cloudflare.com/r2/api/s3/api/#bucket-region).
-- `AWS_ENDPOINT_URL` and endpoints in AWS config files are ignored. Use the
-  URL's `endpoint` instead.
+- For S3 bucket requests, the proxy ignores `AWS_ENDPOINT_URL`,
+  `AWS_ENDPOINT_URL_S3`, and endpoints in AWS config files. Use the URL's
+  `endpoint` instead. Credential providers still use standard AWS settings.
 - For a store with a private CA, add the CA to the proxy's system trust store,
   or point `SSL_CERT_FILE` at a bundle that includes it. Verification can't be
   turned off.
@@ -1159,7 +1160,7 @@ rejected. You can configure private registries explicitly.
 | Mutable captures and retained response memory | 32 MiB accounted, not process RSS |
 | Mutable response body and retained headers | 1 MiB body, 64 KiB headers |
 | Mutable concurrent captures and indexed entries | 16 captures, 1,024 entries |
-| S3 response headers | 2 seconds |
+| S3 GET headers and HEAD requests | [2 seconds each](settings.md#timeout-behavior) |
 | S3 uploads | 4 at once, 256 queued, objects up to 5 GiB |
 | Root CA validity | 10 years |
 | Leaf certificate validity | At most 24 hours |
@@ -1227,6 +1228,7 @@ responses affect an existing grant.
 | `oci_accelerator_s3_uploads_total{outcome="failed"}` keeps rising | The role lacks `s3:PutObject` or `s3:ListBucket`, the bucket name is wrong, or the bucket is slow or unreachable ([grant bucket access](#grant-bucket-access)) |
 | `oci_accelerator_s3_uploads_total{outcome="dropped"}` keeps rising | Pulls cache content faster than four uploads can store it. Dropped entries aren't retried ([uploading to S3](how-it-works.md#uploading-to-s3)) |
 | `oci_accelerator_s3_fetches_total{outcome="unavailable"}` keeps rising | The bucket is unreachable, the bucket name is wrong, or the role lacks `s3:GetObject` or `s3:ListBucket` ([grant bucket access](#grant-bucket-access)) |
+| Full pulls of one digest repeatedly fail after an S3 hit | Check the [object](how-it-works.md#objects-are-named-by-digest) against its SHA-256 digest. A corrupt object of the expected size can pass the header check and fail during streaming. If you confirm corruption, delete that key. The proxy doesn't repair it automatically. The next successful origin fill can upload a replacement |
 | Peers don't form a fleet, or peer warnings appear in logs | Usually an unreachable advertised address, NAT, or a node ID collision. Check `OCI_ACCELERATOR_PEER_ADVERTISE` and [limits and state](#limits-and-state), including its log message table |
 | `.ca-init-*` directories in the CA parent | A crash or SIGKILL interrupted CA initialization. [Clean up staging directories](#clean-up-staging-directories) |
 | Compose warns about existing volumes | The volumes were created by `docker run`. This is expected. Run only one proxy against them |
@@ -1240,8 +1242,8 @@ responses affect an existing grant.
   switch to origin, so the client must retry.
 - After an S3 stream is accepted, a failure can't switch to origin either.
 - Objects over 5 GiB aren't uploaded to S3.
-- Uploads aren't retried, and entries cached before S3 was enabled aren't
-  uploaded. Either reaches the bucket only when an instance fills it again.
+- Enabling S3 doesn't upload existing cache entries. Only a new
+  [origin or peer fill](how-it-works.md#uploading-to-s3) queues an upload.
 - No Kubernetes manifests are provided.
 - See the [testing guide](testing.md#current-limitations) for what the tests
   don't cover.

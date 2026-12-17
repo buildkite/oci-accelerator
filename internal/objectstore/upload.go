@@ -31,8 +31,8 @@ type UploadStats struct {
 }
 
 // Uploader copies committed cache entries to the bucket in the background.
-// Each upload reopens the entry through open, checks whether the object
-// exists, and stores it only when it's missing. Enqueue drops the upload
+// Each upload reopens the entry through open and skips the PUT if HEAD finds
+// the object. Concurrent uploads can both see a miss. Enqueue drops the upload
 // rather than waiting for space in a full queue.
 type Uploader struct {
 	store *Store
@@ -188,7 +188,7 @@ func (s *Store) exists(ctx context.Context, digest string) (bool, error) {
 }
 
 // put stores a committed entry's verified bytes, bounded by the fill timeout.
-// A PUT that doesn't finish leaves no object.
+// A lost response can hide a successful write.
 func (s *Store) put(ctx context.Context, meta cache.Metadata, body io.ReadSeeker) error {
 	ctx, cancel := context.WithTimeout(ctx, s.fillTimeout)
 	defer cancel()
