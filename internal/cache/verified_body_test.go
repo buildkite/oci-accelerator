@@ -31,7 +31,7 @@ func TestVerifyBodyReleasesOnlyVerifiedBodies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			source := &scriptedBody{reads: tc.reads}
 			body := VerifyBody(context.Background(), source, tc.meta, tc.final)
-			got, err := readAllChunks(body)
+			got, err := io.ReadAll(body)
 
 			if tc.wantErr == nil {
 				if err != nil || string(got) != joinReads(tc.reads) {
@@ -75,22 +75,6 @@ func joinReads(reads []scriptedRead) string {
 		joined += read.data
 	}
 	return joined
-}
-
-// readAllChunks reads like a streaming proxy, keeping bytes returned with an error.
-func readAllChunks(r io.Reader) ([]byte, error) {
-	var got []byte
-	buf := make([]byte, 64)
-	for {
-		n, err := r.Read(buf)
-		got = append(got, buf[:n]...)
-		if err == io.EOF {
-			return got, nil
-		}
-		if err != nil {
-			return got, err
-		}
-	}
 }
 
 type scriptedRead struct {

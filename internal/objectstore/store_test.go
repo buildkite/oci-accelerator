@@ -85,6 +85,11 @@ func TestFetchRejectsUnusableObjectsBeforeAcceptingThem(t *testing.T) {
 		{name: "wrong length", handler: func(w http.ResponseWriter, _ *http.Request) {
 			writeObject(w, "other length")
 		}},
+		{name: "partial with matching length", handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Range", "bytes 1-11/12")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "layer bytes")
+		}},
 		{name: "slow headers", handler: func(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
@@ -239,7 +244,9 @@ func TestOpenDoesNotFollowRedirects(t *testing.T) {
 	}))
 	t.Cleanup(insecure.Close)
 
+	requests := map[string]*atomic.Int32{http.MethodGet: {}, http.MethodHead: {}, http.MethodPut: {}}
 	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests[r.Method].Add(1)
 		http.Redirect(w, r, insecure.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
 	}))
 	t.Cleanup(endpoint.Close)
@@ -270,10 +277,17 @@ func TestOpenDoesNotFollowRedirects(t *testing.T) {
 	if _, err := store.exists(context.Background(), meta.Digest); err == nil {
 		t.Error("exists followed the redirect")
 	}
+
 	// Go never follows a redirect for a PUT with a body that it can't replay,
 	// so only an empty body tests the client's own policy.
 	if err := store.put(context.Background(), testMeta(""), strings.NewReader("")); err == nil {
 		t.Error("put followed the redirect")
+	}
+
+	for method, count := range requests {
+		if got := count.Load(); got != 1 {
+			t.Errorf("HTTPS endpoint received %d %s requests, want 1", got, method)
+		}
 	}
 	if got := insecureRequests.Load(); got != 0 {
 		t.Errorf("redirect target received %d requests, want 0", got)

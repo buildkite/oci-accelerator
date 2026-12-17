@@ -123,6 +123,7 @@ func (s *Store) Fetch(ctx context.Context, meta cache.Metadata) (io.ReadCloser, 
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(s.objectKey(meta.Digest)),
 	})
+
 	// A timer that fired as the response arrived still rejects it. Refusing a
 	// late answer is the safe direction, because origin is still available.
 	answered := headers.Stop()
@@ -131,6 +132,7 @@ func (s *Store) Fetch(ctx context.Context, meta cache.Metadata) (io.ReadCloser, 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+
 		// Only a missing key is a miss. A missing bucket also answers 404,
 		// and must look like a fault rather than a cold bucket.
 		var missing *types.NoSuchKey
@@ -141,7 +143,7 @@ func (s *Store) Fetch(ctx context.Context, meta cache.Metadata) (io.ReadCloser, 
 	}
 
 	// Validate before accepting, while the caller can still use origin.
-	if !answered || output.ContentLength == nil || *output.ContentLength != meta.Size {
+	if !answered || output.ContentRange != nil || output.ContentLength == nil || *output.ContentLength != meta.Size {
 		output.Body.Close()
 		cancel()
 		return nil, fmt.Errorf("%w: late or mismatched response headers", errUnavailable)
