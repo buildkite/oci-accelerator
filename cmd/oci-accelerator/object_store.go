@@ -21,7 +21,6 @@ func openObjectStore(ctx context.Context, cfg config.Config) (*objectstore.Store
 		Bucket:      cfg.ObjectStore.Bucket,
 		Prefix:      cfg.ObjectStore.Prefix,
 		Endpoint:    cfg.ObjectStore.Endpoint,
-		PathStyle:   cfg.ObjectStore.PathStyle,
 		FillTimeout: cfg.Cache.FillTimeout,
 	})
 	if err != nil {

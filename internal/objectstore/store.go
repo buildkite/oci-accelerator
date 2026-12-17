@@ -37,7 +37,6 @@ type Config struct {
 	Bucket      string
 	Prefix      string        // Optional object name prefix, without leading or trailing slashes.
 	Endpoint    string        // Optional HTTPS endpoint for S3-compatible stores.
-	PathStyle   bool          // Address objects as https://host/bucket/key.
 	FillTimeout time.Duration // Bounds each whole transfer.
 }
 
@@ -77,8 +76,10 @@ func clientOptions(cfg Config) func(*s3.Options) {
 		if cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
-		o.UsePathStyle = cfg.PathStyle
+		o.UsePathStyle = cfg.Endpoint != ""
+
 		o.HTTPClient = withoutRedirects(o.HTTPClient)
+
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	}
@@ -103,7 +104,7 @@ func newStore(client *s3.Client, cfg Config) *Store {
 	return &Store{
 		client:        client,
 		bucket:        cfg.Bucket,
-		prefix:        strings.Trim(cfg.Prefix, "/"),
+		prefix:        cfg.Prefix,
 		fillTimeout:   cfg.FillTimeout,
 		headerTimeout: headerTimeout,
 	}

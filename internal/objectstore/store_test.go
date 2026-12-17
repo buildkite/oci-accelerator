@@ -218,9 +218,13 @@ func TestOpenUsesOnlyTheConfiguredEndpoint(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		got := aws.ToString(store.client.Options().BaseEndpoint)
+		opts := store.client.Options()
+		got := aws.ToString(opts.BaseEndpoint)
 		if got != endpoint {
 			t.Errorf("endpoint = %q, want %q", got, endpoint)
+		}
+		if opts.UsePathStyle != (endpoint != "") {
+			t.Errorf("endpoint %q: unexpected path-style addressing = %t", endpoint, opts.UsePathStyle)
 		}
 	}
 }
@@ -251,7 +255,7 @@ func TestOpenDoesNotFollowRedirects(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 
-	store, err := Open(context.Background(), Config{Bucket: "layers", Endpoint: endpoint.URL, PathStyle: true, FillTimeout: time.Minute})
+	store, err := Open(context.Background(), Config{Bucket: "layers", Endpoint: endpoint.URL, FillTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +301,6 @@ func testStore(t *testing.T, cfg Config, handler http.HandlerFunc) *Store {
 
 	cfg.Bucket = "layers"
 	cfg.Endpoint = server.URL
-	cfg.PathStyle = true
 	if cfg.FillTimeout == 0 {
 		cfg.FillTimeout = time.Minute
 	}

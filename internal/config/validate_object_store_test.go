@@ -18,15 +18,15 @@ func TestObjectStoreConfiguration(t *testing.T) {
 		{"s3://images/team%20a/oci%3F", ObjectStore{Bucket: "images", Prefix: "team a/oci?"}},
 		{
 			"s3://ci-image-cache/team?endpoint=minio.example:9000",
-			ObjectStore{Bucket: "ci-image-cache", Prefix: "team", Endpoint: "https://minio.example:9000", PathStyle: true},
+			ObjectStore{Bucket: "ci-image-cache", Prefix: "team", Endpoint: "https://minio.example:9000"},
 		},
 		{
 			"s3://images?endpoint=minio.example:65535",
-			ObjectStore{Bucket: "images", Endpoint: "https://minio.example:65535", PathStyle: true},
+			ObjectStore{Bucket: "images", Endpoint: "https://minio.example:65535"},
 		},
 		{
-			"s3://images?endpoint=[2001:db8::1]:9000",
-			ObjectStore{Bucket: "images", Endpoint: "https://[2001:db8::1]:9000", PathStyle: true},
+			"s3://images?endpoint=[2001:0DB8::1]:443",
+			ObjectStore{Bucket: "images", Endpoint: "https://[2001:0DB8::1]:443"},
 		},
 		{"s3://images/" + strings.Repeat("a", 952), ObjectStore{Bucket: "images", Prefix: strings.Repeat("a", 952)}},
 	} {
@@ -74,6 +74,7 @@ func TestObjectStoreValidation(t *testing.T) {
 		{"endpoint scheme", "s3://images?endpoint=https://minio.example", "endpoint must be a host and optional port"},
 		{"endpoint path", "s3://images?endpoint=minio.example/images", "endpoint must be a host and optional port"},
 		{"endpoint credentials", "s3://images?endpoint=key:secret@minio.example", "endpoint must be a host and optional port"},
+		{"empty DNS label", "s3://images?endpoint=bad..host", "endpoint must be a host and optional port"},
 		{"endpoint empty port", "s3://images?endpoint=minio.example:", "endpoint must be a host and optional port"},
 		{"empty endpoint", "s3://images?endpoint=", "endpoint must be a host and optional port"},
 		{"endpoint without host", "s3://images?endpoint=:9000", "endpoint must be a host and optional port"},

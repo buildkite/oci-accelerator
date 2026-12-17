@@ -4,10 +4,11 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/buildkite/oci-accelerator/internal/hostport"
 )
 
 // maxObjectPrefixBytes keeps "<prefix>/sha256/<64 hex>" within S3's 1024-byte
@@ -50,7 +51,7 @@ func parseObjectStore(raw string) (ObjectStore, error) {
 		return ObjectStore{}, err
 	}
 
-	return ObjectStore{Bucket: u.Host, Prefix: prefix, Endpoint: endpoint, PathStyle: endpoint != ""}, nil
+	return ObjectStore{Bucket: u.Host, Prefix: prefix, Endpoint: endpoint}, nil
 }
 
 // objectStoreEndpoint returns the HTTPS endpoint from the URL's only allowed
@@ -70,30 +71,14 @@ func objectStoreEndpoint(rawQuery string) (string, error) {
 	if !set {
 		return "", nil
 	}
-	if !validEndpointHost(values[0]) {
+
+	// Unlike a bare host, an IPv6 address in a URL needs brackets.
+	host := values[0]
+	_, err = hostport.Parse(host, "443")
+	if err != nil || strings.Count(host, ":") > 1 && !strings.HasPrefix(host, "[") {
 		return "", invalid("endpoint must be a host and optional port from 1 to 65535, without a scheme, path, or credentials", "S3_URL")
 	}
-	return "https://" + values[0], nil
-}
-
-// validEndpointHost accepts a host with an optional port, such as
-// "minio.example:9000" or "[2001:db8::1]:9000".
-func validEndpointHost(host string) bool {
-	u, err := url.Parse("https://" + host)
-	if err != nil || u.Host != host || u.Hostname() == "" {
-		return false
-	}
-
-	// An empty port, as in "host:", leaves a bare colon in Host. An IPv6
-	// address needs brackets, or its last group reads as a port.
-	if strings.HasSuffix(host, ":") || strings.Contains(u.Hostname(), ":") && !strings.HasPrefix(host, "[") {
-		return false
-	}
-	if port := u.Port(); port != "" {
-		number, err := strconv.ParseUint(port, 10, 16)
-		return err == nil && number != 0
-	}
-	return true
+	return "https://" + host, nil
 }
 
 // validBucketName applies S3's general purpose bucket naming rules that the

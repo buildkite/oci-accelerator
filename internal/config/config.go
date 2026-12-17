@@ -81,10 +81,9 @@ type Peer struct {
 // ObjectStore locates the S3 bucket that shares cache entries. An empty
 // Bucket disables it.
 type ObjectStore struct {
-	Bucket    string
-	Prefix    string
-	Endpoint  string
-	PathStyle bool
+	Bucket   string
+	Prefix   string
+	Endpoint string
 }
 
 type rawConfig struct {
