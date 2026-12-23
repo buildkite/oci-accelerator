@@ -77,12 +77,10 @@ func (t registryTransport) pumpRangeFill(fetch *rangeFetch, source *fillingBody)
 		}
 		source.Close()
 
-		t.metrics.mu.Lock()
-		t.metrics.upstreamBytes += uint64(source.stats.upstreamBytes)
-		t.metrics.peerBytes += uint64(source.stats.peerBytes)
-		t.metrics.s3Bytes += uint64(source.stats.s3Bytes)
-		t.metrics.fills[source.stats.fill]++
-		t.metrics.mu.Unlock()
+		t.metrics.upstreamBytes.Add(float64(source.stats.upstreamBytes))
+		t.metrics.peerBytes.Add(float64(source.stats.peerBytes))
+		t.metrics.s3Bytes.Add(float64(source.stats.s3Bytes))
+		t.metrics.fills.WithLabelValues(source.stats.fill).Inc()
 	}()
 
 	return reader

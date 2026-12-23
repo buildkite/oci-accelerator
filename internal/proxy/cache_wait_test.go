@@ -588,8 +588,8 @@ func TestCacheFillWaitReturnsCancellationError(t *testing.T) {
 			if got != nil || retry || !errors.Is(err, context.Canceled) {
 				t.Fatalf("resolveResponse = (%v, %v, %v), want (nil, false, canceled)", got, retry, err)
 			}
-			if closes != 1 || stats.upstreamBytes != 0 || stats.fallback != "" || transport.metrics.activeWaits != 0 {
-				t.Fatalf("cancellation cleanup: closes=%d stats=%+v activeWaits=%d", closes, stats, transport.metrics.activeWaits)
+			if closes != 1 || stats.upstreamBytes != 0 || stats.fallback != "" || transport.metrics.snapshot().activeWaits != 0 {
+				t.Fatalf("cancellation cleanup: closes=%d stats=%+v activeWaits=%d", closes, stats, transport.metrics.snapshot().activeWaits)
 			}
 			if !complete && store.Stats().Fills != 1 {
 				t.Fatal("follower cancellation disturbed leader fill")

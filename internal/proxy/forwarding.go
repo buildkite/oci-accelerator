@@ -79,9 +79,7 @@ func (p *Proxy) interceptHandler(target hostport.HostPort) http.Handler {
 		clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 
 		// Count this request as in-flight.
-		p.metrics.mu.Lock()
-		p.metrics.activeRequests++
-		p.metrics.mu.Unlock()
+		p.metrics.activeRequests.Inc()
 
 		// Classify the request to decide cache eligibility, climbing the ladder
 		// only as far as the shape and then the headers allow.

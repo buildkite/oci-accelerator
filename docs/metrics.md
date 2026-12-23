@@ -10,6 +10,9 @@ fixed values and never contain clients, repositories, paths, digests, tokens,
 or URLs. Counters reset when the process restarts. Request body counters update
 when each request completes.
 
+Counters update independently, so a scrape can include only part of a request
+that is completing. Many labeled metrics are absent until their first event.
+
 ## Requests
 
 | Metric | Type | Description |

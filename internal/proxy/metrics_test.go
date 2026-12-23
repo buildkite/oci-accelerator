@@ -18,13 +18,12 @@ import (
 	"time"
 )
 
-func TestMetricsSnapshotCopiesAllFieldsAndOwnsMaps(t *testing.T) {
+func TestMetricsFinishRecordsEveryField(t *testing.T) {
 	m := newMetrics()
-	m.upstream = 2
-	m.activeRequests = 6
-	m.activeWaits = 7
-	s := &requestStats{cache: "miss", fill: "stored", wait: "complete", fallback: "retry", reject: "vary", upstreamBytes: 3, immutable: true, peer: "unavailable", s3: "miss", s3Bytes: 5}
+	m.activeRequests.Set(6)
+	s := &requestStats{cache: "miss", fill: "stored", wait: "complete", fallback: "retry", reject: "vary", upstreamBytes: 3, immutable: true, peer: "unavailable", peerBytes: 6, s3: "miss", s3Bytes: 5}
 	m.finish(s, "complete", http.StatusOK, 20*time.Millisecond, 4)
+
 	want := metricsSnapshot{
 		requests:        map[string]uint64{"complete": 1},
 		statuses:        map[string]uint64{"2xx": 1},
@@ -35,35 +34,16 @@ func TestMetricsSnapshotCopiesAllFieldsAndOwnsMaps(t *testing.T) {
 		rejects:         map[string]uint64{"vary": 1},
 		peers:           map[string]uint64{"unavailable": 1},
 		s3:              map[string]uint64{"miss": 1},
-		upstream:        2,
 		upstreamBytes:   3,
 		downstreamBytes: 4,
+		peerBytes:       6,
 		s3Bytes:         5,
 		servedBytes:     map[string]uint64{"cache": 0, "origin": 4},
 		servedEntries:   map[string]uint64{"cache": 0, "origin": 1},
-		durations:       [8]uint64{0, 1},
-		durationSum:     .02,
 		activeRequests:  5,
-		activeWaits:     7,
 	}
-	got := m.snapshot()
-	if !reflect.DeepEqual(got, want) {
+	if got := m.snapshot(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("snapshot = %+v, want %+v", got, want)
-	}
-	for _, counts := range []map[string]uint64{got.requests, got.statuses, got.cache, got.fills, got.waits, got.fallback, got.rejects, got.peers, got.s3, got.servedBytes, got.servedEntries} {
-		for key := range counts {
-			counts[key]++
-		}
-		counts["snapshot-only"] = 99
-	}
-	got.durations[1]++
-	if current := m.snapshot(); !reflect.DeepEqual(current, want) {
-		t.Fatalf("snapshot mutation changed live metrics: %+v", current)
-	}
-	previous := m.snapshot()
-	m.finish(s, "complete", http.StatusOK, time.Second, 8)
-	if !reflect.DeepEqual(previous, want) {
-		t.Fatalf("live update changed an existing snapshot: %+v", previous)
 	}
 }
 
@@ -315,8 +295,8 @@ func TestMetricsCountsRedirectsWithoutStackingTrace(t *testing.T) {
 
 func TestMetricsHandlerIsBoundedAndRedacted(t *testing.T) {
 	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
-	p.metrics.upstream = 2
-	p.metrics.requests["complete"] = 1
+	p.metrics.upstream.Add(2)
+	p.metrics.requests.WithLabelValues("complete").Inc()
 	r := httptest.NewRequest("GET", "http://metrics.invalid/metrics?token=secret", nil)
 	w := httptest.NewRecorder()
 	p.MetricsHandler().ServeHTTP(w, r)
@@ -388,7 +368,7 @@ func TestImmutableObjectMetricsBlobManifestAndAuthorizationGrantHits(t *testing.
 
 func TestImmutableObjectMetricsExcludeBypassesAndCountInterruptedBytesOnly(t *testing.T) {
 	m := newMetrics()
-	m.activeRequests = 4
+	m.activeRequests.Set(4)
 	for _, stats := range []*requestStats{
 		{immutable: false, cache: "hit"}, // query, unsupported digest, or an original conditional/range request
 		{immutable: true, cache: "miss"}, // interrupted origin delivery
@@ -465,7 +445,6 @@ func TestHeapAllocBytesGaugeReportsPositiveLiveHeap(t *testing.T) {
 	w := httptest.NewRecorder()
 	p.MetricsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	body := w.Body.String()
-	var value uint64
 	// Match the sample line, not the "# TYPE ... gauge" declaration, by anchoring
 	// on the preceding newline.
 	line := "\noci_accelerator_heap_alloc_bytes "
@@ -478,14 +457,14 @@ func TestHeapAllocBytesGaugeReportsPositiveLiveHeap(t *testing.T) {
 	if end < 0 {
 		t.Fatalf("heap_alloc_bytes gauge not newline-terminated: %q", rest)
 	}
-	if _, err := fmt.Sscanf(rest[:end], "%d", &value); err != nil || value == 0 {
-		t.Fatalf("heap_alloc_bytes value = %q (parsed %d, err %v), want positive integer", rest[:end], value, err)
+	if value, err := strconv.ParseFloat(rest[:end], 64); err != nil || value <= 0 {
+		t.Fatalf("heap_alloc_bytes value = %q (parsed %g, err %v), want positive number", rest[:end], value, err)
 	}
 }
 
 func TestMetricsHistogramStatusAndOutcomeCounts(t *testing.T) {
 	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
-	p.metrics.activeRequests = 2
+	p.metrics.activeRequests.Set(2)
 	p.metrics.finish(&requestStats{cache: "miss", fill: "stored"}, "complete", 404, 20*time.Millisecond, 12)
 	p.metrics.finish(&requestStats{cache: "bypass", fill: "none"}, "aborted", 0, 6*time.Second, 3)
 	w := httptest.NewRecorder()
@@ -513,7 +492,7 @@ func TestMetricsHistogramBoundaryObservations(t *testing.T) {
 	boundaries := []time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 5 * time.Second}
 	labels := []string{"0.01", "0.05", "0.1", "0.25", "0.5", "1", "5"}
 	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
-	p.metrics.activeRequests = int64(3 * len(boundaries))
+	p.metrics.activeRequests.Set(float64(3 * len(boundaries)))
 	for _, boundary := range boundaries {
 		for _, duration := range []time.Duration{boundary - time.Nanosecond, boundary, boundary + time.Nanosecond} {
 			p.metrics.finish(&requestStats{}, "complete", http.StatusOK, duration, 0)

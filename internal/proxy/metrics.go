@@ -2,54 +2,79 @@ package proxy
 
 import (
 	"fmt"
-	"maps"
 	"net/http"
 	"runtime"
 	runtimemetrics "runtime/metrics"
-	"sort"
-	"strconv"
-	"strings"
-	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/buildkite/oci-accelerator/internal/cache"
 	"github.com/buildkite/oci-accelerator/internal/objectstore"
 )
 
+const metricsNamespace = "oci_accelerator"
+
 type metrics struct {
-	mu                             sync.Mutex
-	requests                       map[string]uint64
-	statuses                       map[string]uint64
-	cache                          map[string]uint64
-	fills                          map[string]uint64
-	waits                          map[string]uint64
-	fallback                       map[string]uint64
-	rejects                        map[string]uint64
-	peers                          map[string]uint64
-	s3                             map[string]uint64
-	upstream                       uint64
-	upstreamBytes, downstreamBytes uint64
-	peerBytes, s3Bytes             uint64
-	servedBytes, servedEntries     map[string]uint64
-	durations                      [len(requestDurationBounds) + 1]uint64
-	durationSum                    float64
-	activeRequests, activeWaits    int64
+	registry                                                              *prometheus.Registry
+	requests, statuses, cache, fills, waits, fallback, rejects, peers, s3 *prometheus.CounterVec
+	servedBytes, servedEntries                                            *prometheus.CounterVec
+	upstream, upstreamBytes, downstreamBytes, peerBytes, s3Bytes          prometheus.Counter
+	duration                                                              prometheus.Histogram
+	activeRequests, activeWaits                                           prometheus.Gauge
 }
 
 func newMetrics() *metrics {
-	return &metrics{
-		requests:      map[string]uint64{},
-		statuses:      map[string]uint64{},
-		cache:         map[string]uint64{},
-		fills:         map[string]uint64{},
-		waits:         map[string]uint64{},
-		fallback:      map[string]uint64{},
-		rejects:       map[string]uint64{},
-		peers:         map[string]uint64{},
-		s3:            map[string]uint64{},
-		servedBytes:   map[string]uint64{"cache": 0, "origin": 0},
-		servedEntries: map[string]uint64{"cache": 0, "origin": 0},
+	registry := prometheus.NewRegistry()
+	factory := promauto.With(registry)
+
+	vec := func(name, label, help string) *prometheus.CounterVec {
+		return factory.NewCounterVec(prometheus.CounterOpts{Namespace: metricsNamespace, Name: name, Help: help}, []string{label})
 	}
+	counter := func(name, help string) prometheus.Counter {
+		return factory.NewCounter(prometheus.CounterOpts{Namespace: metricsNamespace, Name: name, Help: help})
+	}
+	gauge := func(name, help string) prometheus.Gauge {
+		return factory.NewGauge(prometheus.GaugeOpts{Namespace: metricsNamespace, Name: name, Help: help})
+	}
+
+	// Counters update independently, so a scrape can observe part of a request.
+	m := &metrics{
+		registry:        registry,
+		requests:        vec("requests_total", "outcome", "Completed requests."),
+		statuses:        vec("request_status_total", "class", "Responses by status class."),
+		cache:           vec("cache_total", "outcome", "Cache lookups."),
+		fills:           vec("fills_total", "outcome", "Cache fills by requests."),
+		waits:           vec("waits_total", "outcome", "Waits for another request's fill."),
+		fallback:        vec("fallbacks_total", "outcome", "Requests that fetched upstream again after a wait failed."),
+		rejects:         vec("cache_rejections_total", "reason", "Responses not cached because of their headers."),
+		peers:           vec("peer_fetches_total", "outcome", "Peer source selections."),
+		s3:              vec("s3_fetches_total", "outcome", "S3 lookups."),
+		servedBytes:     vec("served_bytes_total", "source", "Immutable-object 200 response body bytes written downstream, including interrupted transfers, by body source."),
+		servedEntries:   vec("served_entries_total", "source", "Completed immutable-object 200 response deliveries, not unique objects, by body source."),
+		upstream:        counter("upstream_get_attempts_total", "GET connection-acquisition attempts, including transport retries and DNS/dial/TLS failures before sending."),
+		upstreamBytes:   counter("upstream_body_bytes_total", "Body bytes read from upstream registries."),
+		downstreamBytes: counter("downstream_bytes_total", "Body bytes sent to clients."),
+		peerBytes:       counter("peer_body_bytes_total", "Body bytes read from peers."),
+		s3Bytes:         counter("s3_body_bytes_total", "Body bytes read from S3."),
+		activeRequests:  gauge("active_requests", "Requests in progress."),
+		activeWaits:     gauge("active_waits", "Requests waiting for another request's fill or mutable capture."),
+		duration: factory.NewHistogram(prometheus.HistogramOpts{
+			Namespace: metricsNamespace, Name: "request_duration_seconds", Help: "Request duration.",
+			Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 5},
+		}),
+	}
+
+	// Start these series at zero. The optional peer and S3 sources appear on
+	// first delivery.
+	for _, source := range []string{"cache", "origin"} {
+		m.servedBytes.WithLabelValues(source)
+		m.servedEntries.WithLabelValues(source)
+	}
+
+	return m
 }
 
 type requestStats struct {
@@ -71,157 +96,63 @@ type requestStats struct {
 
 type statsKey struct{}
 
-// Finite histogram bounds, shared by classification and scrape labels.
-var requestDurationBounds = [...]time.Duration{
-	10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond,
-	250 * time.Millisecond, 500 * time.Millisecond, time.Second, 5 * time.Second,
+// MetricsHandler returns the Prometheus handler. The command serves it on a
+// separate metrics listener, never on the proxy listener.
+func (p *Proxy) MetricsHandler() http.Handler {
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(p.metrics.registry, proxyCollector{p})
+	return promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
 }
 
-// MetricsHandler returns the Prometheus text-format handler. The command
-// serves it on a separate metrics listener, never on the proxy listener.
-func (p *Proxy) MetricsHandler() http.Handler { return http.HandlerFunc(p.writeMetrics) }
+// proxyCollector reports values owned by the store, uploader, and runtime,
+// reading each owner once per scrape so its samples are consistent.
+type proxyCollector struct{ p *Proxy }
 
-func (p *Proxy) writeMetrics(w http.ResponseWriter, _ *http.Request) {
-	// Take consistent point-in-time copies of proxy, cache, and heap counters.
-	m := p.metrics.snapshot()
-	cs := cacheStats(p)
-	heapAlloc := heapAllocBytes()
+// Describe sends nothing because the S3 series depend on configuration.
+func (proxyCollector) Describe(chan<- *prometheus.Desc) {}
 
-	// Emit the Prometheus text exposition content type.
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-
-	var b strings.Builder
-
-	// Helper that renders a labeled counter family with deterministically sorted keys.
-	writeMap := func(name, label string, values map[string]uint64) {
-		fmt.Fprintf(&b, "# TYPE %s counter\n", name)
-		keys := make([]string, 0, len(values))
-		for k := range values {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fmt.Fprintf(&b, "%s{%s=%q} %d\n", name, label, k, values[k])
-		}
+func (c proxyCollector) Collect(out chan<- prometheus.Metric) {
+	const counter, gauge = prometheus.CounterValue, prometheus.GaugeValue
+	describe := func(name, help string, labels ...string) *prometheus.Desc {
+		return prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, "", name), help, labels, nil)
+	}
+	emit := func(kind prometheus.ValueType, name, help string, value float64) {
+		out <- prometheus.MustNewConstMetric(describe(name, help), kind, value)
 	}
 
-	// Helper that renders a single unlabeled scalar counter or gauge.
-	writeScalar := func(name, kind string, value any) {
-		fmt.Fprintf(&b, "# TYPE oci_accelerator_%s %s\noci_accelerator_%s %d\n", name, kind, name, value)
+	// Emit cache occupancy, fill, eviction, and admission statistics.
+	cs := cacheStats(c.p)
+	emit(gauge, "cache_entries", "Entries in the cache.", float64(cs.Entries))
+	emit(gauge, "cache_fills", "Fills in progress, including reservations still staging.", float64(cs.Fills+cs.Pending))
+	emit(gauge, "cache_bytes", "Bytes stored in the cache, excluding filesystem overhead.", float64(cs.Bytes))
+	emit(gauge, "cache_reserved_bytes", "Bytes reserved for fills in progress.", float64(cs.Reserved))
+	emit(gauge, "cache_readers", "Open readers of cached entries.", float64(cs.Readers))
+	emit(counter, "cache_evictions_total", "Entries evicted to stay within limits.", float64(cs.Evictions))
+	emit(counter, "store_fill_success_total", "Fills committed to disk.", float64(cs.FillSuccess))
+	emit(counter, "store_fill_failure_total", "Fills that failed.", float64(cs.FillFailure))
+	emit(counter, "store_fill_abort_total", "Fills abandoned before completion.", float64(cs.FillAbort))
+	emit(counter, "store_fill_expiry_total", "Fills that exceeded their time limit.", float64(cs.FillExpiry))
+
+	admissions := describe("cache_admissions_total", "Cache admission decisions.", "reason")
+	for reason := cache.AdmissionReason(0); reason < cache.AdmissionReasonCount; reason++ {
+		out <- prometheus.MustNewConstMetric(admissions, counter, float64(cs.Admissions[reason]), reason.String())
 	}
-
-	// Emit all labeled counter families collected from the request pipeline.
-	writeMap("oci_accelerator_requests_total", "outcome", m.requests)
-	writeMap("oci_accelerator_request_status_total", "class", m.statuses)
-	writeMap("oci_accelerator_cache_total", "outcome", m.cache)
-	writeMap("oci_accelerator_fills_total", "outcome", m.fills)
-	writeMap("oci_accelerator_waits_total", "outcome", m.waits)
-	writeMap("oci_accelerator_fallbacks_total", "outcome", m.fallback)
-	writeMap("oci_accelerator_cache_rejections_total", "reason", m.rejects)
-	writeMap("oci_accelerator_peer_fetches_total", "outcome", m.peers)
-	writeMap("oci_accelerator_s3_fetches_total", "outcome", m.s3)
-
-	// Emit upstream/downstream traffic counters and live activity gauges.
-	b.WriteString("# HELP oci_accelerator_upstream_get_attempts_total GET connection-acquisition attempts, including transport retries and DNS/dial/TLS failures before sending.\n")
-	writeScalar("upstream_get_attempts_total", "counter", m.upstream)
-	writeScalar("upstream_body_bytes_total", "counter", m.upstreamBytes)
-	writeScalar("peer_body_bytes_total", "counter", m.peerBytes)
-	writeScalar("s3_body_bytes_total", "counter", m.s3Bytes)
-	writeScalar("downstream_bytes_total", "counter", m.downstreamBytes)
-	b.WriteString("# HELP oci_accelerator_served_bytes_total Immutable-object 200 response body bytes written downstream, including interrupted transfers, by body source.\n")
-	writeMap("oci_accelerator_served_bytes_total", "source", m.servedBytes)
-	b.WriteString("# HELP oci_accelerator_served_entries_total Completed immutable-object 200 response deliveries, not unique objects, by body source.\n")
-	writeMap("oci_accelerator_served_entries_total", "source", m.servedEntries)
-	writeScalar("active_requests", "gauge", m.activeRequests)
-	writeScalar("active_waits", "gauge", m.activeWaits)
-	writeScalar("active_connections", "gauge", p.connectionCount())
-
-	// Emit cache occupancy, fill, and eviction statistics.
-	writeScalar("cache_entries", "gauge", cs.Entries)
-	writeScalar("cache_fills", "gauge", cs.Fills+cs.Pending)
-	writeScalar("cache_bytes", "gauge", cs.Bytes)
-	writeScalar("cache_reserved_bytes", "gauge", cs.Reserved)
-	writeScalar("cache_readers", "gauge", cs.Readers)
-	writeScalar("cache_evictions_total", "counter", cs.Evictions)
-	writeScalar("store_fill_success_total", "counter", cs.FillSuccess)
-	writeScalar("store_fill_failure_total", "counter", cs.FillFailure)
-	writeScalar("store_fill_abort_total", "counter", cs.FillAbort)
-	writeScalar("store_fill_expiry_total", "counter", cs.FillExpiry)
 
 	// Emit S3 upload counters when an uploader is installed.
-	if p.uploadStats != nil {
-		uploads := p.uploadStats()
-		b.WriteString("# TYPE oci_accelerator_s3_uploads_total counter\n")
+	if c.p.uploadStats != nil {
+		uploads := c.p.uploadStats()
+		decisions := describe("s3_uploads_total", "Upload decisions.", "outcome")
 		for _, outcome := range objectstore.UploadOutcomes {
-			fmt.Fprintf(&b, "oci_accelerator_s3_uploads_total{outcome=%q} %d\n", outcome, uploads.Outcomes[outcome])
+			out <- prometheus.MustNewConstMetric(decisions, counter, float64(uploads.Outcomes[outcome]), outcome)
 		}
-		writeScalar("s3_upload_bytes_total", "counter", uploads.Bytes)
-		writeScalar("s3_upload_queue", "gauge", uploads.Queued)
+		emit(counter, "s3_upload_bytes_total", "Object bytes stored by completed PUTs, excluding retries.", float64(uploads.Bytes))
+		emit(gauge, "s3_upload_queue", "Uploads waiting for a worker.", float64(uploads.Queued))
 	}
 
-	// Emit process-level runtime gauges.
-	writeScalar("heap_alloc_bytes", "gauge", heapAlloc)
-	writeScalar("goroutines", "gauge", runtime.NumGoroutine())
-
-	// Emit the per-reason cache admission counter across every enumerated reason.
-	b.WriteString("# TYPE oci_accelerator_cache_admissions_total counter\n")
-	for reason := cache.AdmissionReason(0); reason < cache.AdmissionReasonCount; reason++ {
-		fmt.Fprintf(&b, "oci_accelerator_cache_admissions_total{reason=%q} %d\n", reason.String(), cs.Admissions[reason])
-	}
-
-	// Emit the request-duration histogram with cumulative bucket counts.
-	b.WriteString("# TYPE oci_accelerator_request_duration_seconds histogram\n")
-	var cumulative uint64
-	for i, count := range m.durations {
-		cumulative += count
-		label := "+Inf"
-		if i < len(requestDurationBounds) {
-			label = strconv.FormatFloat(requestDurationBounds[i].Seconds(), 'g', -1, 64)
-		}
-		fmt.Fprintf(&b, "oci_accelerator_request_duration_seconds_bucket{le=%q} %d\n", label, cumulative)
-	}
-
-	// Emit the histogram total count and sum, then flush the response.
-	fmt.Fprintf(&b, "oci_accelerator_request_duration_seconds_count %d\noci_accelerator_request_duration_seconds_sum %g\n", cumulative, m.durationSum)
-	_, _ = fmt.Fprint(w, b.String())
-}
-
-func (m *metrics) snapshot() metricsSnapshot {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return metricsSnapshot{
-		requests:        maps.Clone(m.requests),
-		statuses:        maps.Clone(m.statuses),
-		cache:           maps.Clone(m.cache),
-		fills:           maps.Clone(m.fills),
-		waits:           maps.Clone(m.waits),
-		fallback:        maps.Clone(m.fallback),
-		rejects:         maps.Clone(m.rejects),
-		peers:           maps.Clone(m.peers),
-		s3:              maps.Clone(m.s3),
-		upstream:        m.upstream,
-		upstreamBytes:   m.upstreamBytes,
-		peerBytes:       m.peerBytes,
-		s3Bytes:         m.s3Bytes,
-		downstreamBytes: m.downstreamBytes,
-		servedBytes:     maps.Clone(m.servedBytes),
-		servedEntries:   maps.Clone(m.servedEntries),
-		durations:       m.durations,
-		durationSum:     m.durationSum,
-		activeRequests:  m.activeRequests,
-		activeWaits:     m.activeWaits,
-	}
-}
-
-type metricsSnapshot struct {
-	requests, statuses, cache, fills, waits, fallback, rejects map[string]uint64
-	peers, s3                                                  map[string]uint64
-	upstream, upstreamBytes, downstreamBytes                   uint64
-	peerBytes, s3Bytes                                         uint64
-	servedBytes, servedEntries                                 map[string]uint64
-	durations                                                  [len(requestDurationBounds) + 1]uint64
-	durationSum                                                float64
-	activeRequests, activeWaits                                int64
+	// Emit connection and process-level runtime gauges.
+	emit(gauge, "active_connections", "Open client connections.", float64(c.p.connectionCount()))
+	emit(gauge, "heap_alloc_bytes", "Go heap allocation, not RSS.", float64(heapAllocBytes()))
+	emit(gauge, "goroutines", "Running goroutines.", float64(runtime.NumGoroutine()))
 }
 
 func cacheStats(p *Proxy) cache.Stats {
@@ -246,37 +177,34 @@ func heapAllocBytes() uint64 {
 }
 
 func (m *metrics) finish(s *requestStats, outcome string, status int, d time.Duration, downstream int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.activeRequests--
-	m.requests[outcome]++
-	m.statuses[statusClass(status)]++
-	m.cache[s.cache]++
+	m.requests.WithLabelValues(outcome).Inc()
+	m.statuses.WithLabelValues(statusClass(status)).Inc()
+	m.cache.WithLabelValues(s.cache).Inc()
 
 	// Detached range fills report their outcome when their pump finishes.
 	if s.fill != "none" && s.fill != "background" {
-		m.fills[s.fill]++
+		m.fills.WithLabelValues(s.fill).Inc()
 	}
 	if s.wait != "" {
-		m.waits[s.wait]++
+		m.waits.WithLabelValues(s.wait).Inc()
 	}
 	if s.fallback != "" {
-		m.fallback[s.fallback]++
+		m.fallback.WithLabelValues(s.fallback).Inc()
 	}
 	if s.reject != "" {
-		m.rejects[s.reject]++
+		m.rejects.WithLabelValues(s.reject).Inc()
 	}
 	if s.peer != "" {
-		m.peers[s.peer]++
+		m.peers.WithLabelValues(s.peer).Inc()
 	}
 	if s.s3 != "" {
-		m.s3[s.s3]++
+		m.s3.WithLabelValues(s.s3).Inc()
 	}
 
-	m.upstreamBytes += uint64(s.upstreamBytes)
-	m.peerBytes += uint64(s.peerBytes)
-	m.s3Bytes += uint64(s.s3Bytes)
-	m.downstreamBytes += uint64(downstream)
+	m.upstreamBytes.Add(float64(s.upstreamBytes))
+	m.peerBytes.Add(float64(s.peerBytes))
+	m.s3Bytes.Add(float64(s.s3Bytes))
+	m.downstreamBytes.Add(float64(downstream))
 
 	// Scope by request shape and status, not storage admission, so uncached
 	// origin responses still count. Grant hits record "hit".
@@ -289,18 +217,17 @@ func (m *metrics) finish(s *requestStats, outcome string, status int, d time.Dur
 		} else if s.s3 == "hit" {
 			source = "s3"
 		}
-		m.servedBytes[source] += uint64(downstream)
+		m.servedBytes.WithLabelValues(source).Add(float64(downstream))
 		if outcome == "complete" {
-			m.servedEntries[source]++
+			m.servedEntries.WithLabelValues(source).Inc()
 		}
 	}
 
-	i := 0
-	for i < len(requestDurationBounds) && d > requestDurationBounds[i] {
-		i++
-	}
-	m.durations[i]++
-	m.durationSum += d.Seconds()
+	m.duration.Observe(d.Seconds())
+
+	// Drop the gauge last so zero means every finished request is fully recorded.
+	// Detached range fills report separately.
+	m.activeRequests.Dec()
 }
 
 func statusClass(status int) string {

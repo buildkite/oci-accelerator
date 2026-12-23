@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/buildkite/oci-accelerator/internal/ca"
 	"github.com/buildkite/oci-accelerator/internal/cache"
 	"github.com/buildkite/oci-accelerator/internal/cache/cachetest"
@@ -330,14 +332,59 @@ func awaitNoActiveRequests(t *testing.T, p *Proxy) {
 	t.Helper()
 	var active int64
 	if waitUntil(3*time.Second, func() bool {
-		p.metrics.mu.Lock()
-		active = p.metrics.activeRequests
-		p.metrics.mu.Unlock()
+		active = p.metrics.snapshot().activeRequests
 		return active == 0
 	}) {
 		return
 	}
 	t.Fatalf("metrics request completion was not recorded (got %d active requests)", active)
+}
+
+type metricsSnapshot struct {
+	requests, statuses, cache, fills, waits, fallback, rejects, peers, s3 map[string]uint64
+	servedBytes, servedEntries                                            map[string]uint64
+	upstream, upstreamBytes, downstreamBytes, peerBytes, s3Bytes          uint64
+	activeRequests, activeWaits                                           int64
+}
+
+// snapshot reads the request metrics back through the registry.
+func (m *metrics) snapshot() metricsSnapshot {
+	families, err := m.registry.Gather()
+	if err != nil {
+		panic(err)
+	}
+
+	labeled, scalar := map[string]map[string]uint64{}, map[string]float64{}
+	for _, f := range families {
+		values := map[string]uint64{}
+		for _, s := range f.Metric {
+			v := s.GetCounter().GetValue() + s.GetGauge().GetValue()
+			if len(s.Label) == 0 {
+				scalar[f.GetName()] = v
+			} else {
+				values[s.Label[0].GetValue()] = uint64(v)
+			}
+		}
+		labeled[f.GetName()] = values
+	}
+
+	vec := func(n string) map[string]uint64 {
+		if v := labeled[prometheus.BuildFQName(metricsNamespace, "", n)]; v != nil {
+			return v
+		}
+		return map[string]uint64{}
+	}
+	num := func(n string) uint64 { return uint64(scalar[prometheus.BuildFQName(metricsNamespace, "", n)]) }
+
+	return metricsSnapshot{
+		requests: vec("requests_total"), statuses: vec("request_status_total"), cache: vec("cache_total"),
+		fills: vec("fills_total"), waits: vec("waits_total"), fallback: vec("fallbacks_total"),
+		rejects: vec("cache_rejections_total"), peers: vec("peer_fetches_total"), s3: vec("s3_fetches_total"),
+		servedBytes: vec("served_bytes_total"), servedEntries: vec("served_entries_total"),
+		upstream: num("upstream_get_attempts_total"), upstreamBytes: num("upstream_body_bytes_total"),
+		downstreamBytes: num("downstream_bytes_total"), peerBytes: num("peer_body_bytes_total"), s3Bytes: num("s3_body_bytes_total"),
+		activeRequests: int64(scalar["oci_accelerator_active_requests"]), activeWaits: int64(scalar["oci_accelerator_active_waits"]),
+	}
 }
 
 func eventuallyLifecycle(t *testing.T, timeout time.Duration, condition func() bool, description string) {
