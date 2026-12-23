@@ -112,10 +112,8 @@ func (t registryTransport) invalidateMutableResponse(req *http.Request, resp *ht
 
 func (t registryTransport) waitMutable(req *http.Request, key [32]byte, entry *mutableEntry, stats *requestStats, approval *authorizationEntry, grant *authorizationGrant) (*http.Response, error) {
 	if t.metrics != nil {
-		t.metrics.mu.Lock()
-		t.metrics.activeWaits++
-		t.metrics.mu.Unlock()
-		defer func() { t.metrics.mu.Lock(); t.metrics.activeWaits--; t.metrics.mu.Unlock() }()
+		t.metrics.activeWaits.Inc()
+		defer t.metrics.activeWaits.Dec()
 	}
 
 	timer := time.NewTimer(t.fillWaitTimeout)

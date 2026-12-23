@@ -161,10 +161,8 @@ func (t registryTransport) roundTrip(req *http.Request, mayWait bool) (*http.Res
 		if current.Method == http.MethodGet {
 			networkRequest = current.WithContext(httptrace.WithClientTrace(current.Context(), &httptrace.ClientTrace{
 				GetConn: func(string) {
-					t.metrics.mu.Lock()
-					t.metrics.upstream++
+					t.metrics.upstream.Inc()
 					stats.upstreamGetAttempts++
-					t.metrics.mu.Unlock()
 				},
 			}))
 		}
