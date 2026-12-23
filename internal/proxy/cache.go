@@ -13,7 +13,7 @@ import (
 // 1. a response whose Body the caller must close (bypass, cache hit, or fill)
 // 2. retry=true after the upstream body has been closed, so the caller must not touch it
 // 3. an error if cancelled while waiting.
-func (t registryTransport) resolveResponse(req *http.Request, resp *http.Response, permitted, mayWait bool, stats *requestStats) (response *http.Response, retry bool, err error) {
+func (t registryTransport) resolveResponse(req *http.Request, resp *http.Response, permitted, mayWait bool, stats *requestStats) (*http.Response, bool, error) {
 	// Meter every upstream byte read, whatever the outcome below.
 	stream := &countedBody{ReadCloser: resp.Body, stats: stats}
 	resp.Body = stream
