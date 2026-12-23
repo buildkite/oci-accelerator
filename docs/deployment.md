@@ -965,7 +965,6 @@ of AWS.
 | --- | --- |
 | AWS, whole bucket | `s3://ci-image-cache` |
 | AWS, under a prefix | `s3://ci-image-cache/oci-accelerator` |
-| AWS, shared bucket with a nested prefix | `s3://shared-artifacts/ci/oci-accelerator` |
 | AWS, bucket name with dots | `s3://ci.image.cache` |
 | AWS, prefix with a space | `s3://ci-image-cache/team%20a` |
 | MinIO on a custom port | `s3://ci-image-cache?endpoint=minio.internal.example:9000` |
@@ -990,8 +989,9 @@ of AWS.
   AWS configuration below.
 - Quote a URL that contains `?` on a command line, such as
   `docker run -e 'OCI_ACCELERATOR_S3_URL=s3://ci-image-cache?endpoint=minio.internal.example:9000'`,
-  because some shells expand `?` as a wildcard. Don't quote it in
-  `.env.container`, because Docker keeps the quotes.
+  because some shells expand `?` as a wildcard. In `.env.container`, write it
+  unquoted, as the [container environment file](#container-environment-file)
+  requires.
 
 #### Configure AWS access
 
@@ -999,23 +999,38 @@ of AWS.
   as `AWS_REGION` with an EC2 instance role, an ECS task role, EKS Pod Identity,
   or IRSA. There are no proxy settings for credentials. For other stores, set
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to the store's keys.
-- Startup fails if no region resolves. The region isn't read from instance
-  metadata, so set `AWS_REGION` on EC2 too. `--check` doesn't load AWS
-  configuration, so it can't catch this. Cloudflare documents `auto` as the
+- In a container, put AWS variables such as `AWS_REGION` in `.env.container`,
+  or pass them with `-e`.
+- Set `AWS_REGION` to the bucket's region. Startup fails if no region
+  resolves. The region isn't read from instance metadata, so set `AWS_REGION`
+  on EC2 too. `--check` doesn't load AWS configuration, so it can't catch
+  this. Cloudflare documents `auto` as the
   [R2 region](https://developers.cloudflare.com/r2/api/s3/api/#bucket-region).
+- With AWS S3, a wrong region makes every request fail. Depending on the
+  bucket and endpoint, AWS S3 appears to answer with a `400` error or a
+  redirect. See AWS's
+  [virtual hosting](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html)
+  page.
 - For S3 bucket requests, the proxy ignores `AWS_ENDPOINT_URL`,
   `AWS_ENDPOINT_URL_S3`, and endpoints in AWS config files. Use the URL's
   `endpoint` instead. Credential providers still use standard AWS settings.
-- For a store with a private CA, add the CA to the proxy's system trust store,
-  or point `SSL_CERT_FILE` at a bundle that includes it. Verification can't be
-  turned off.
+- AWS requests, including credential requests, use `HTTP_PROXY`,
+  `HTTPS_PROXY`, and `NO_PROXY` if they're set. If you set `HTTP_PROXY`, add
+  your credential endpoint to `NO_PROXY`, such as `169.254.169.254` for an EC2
+  instance role. Registry and peer connections ignore these variables.
+- For a store with a private CA, point `AWS_CA_BUNDLE` at a PEM file that
+  includes it, or add the CA to the proxy's system trust store. The bundle
+  replaces the system trust store for every AWS request, including credential
+  requests, so it must hold every CA they need. Startup fails if the file can't
+  be read or holds no certificate. Verification can't be turned off.
 - The proxy doesn't follow redirects from the store. A store that answers with
   a redirect counts as unavailable, so reads fall back to origin and uploads
   fail.
 
-The proxy's tests use AWS S3's API behavior. Other stores implement a
-compatible subset of the API, but the proxy isn't tested against them. Google
-Cloud Storage needs [HMAC keys](https://docs.cloud.google.com/storage/docs/authentication/hmackeys).
+Other stores implement a compatible subset of AWS S3's API. See the
+[testing guide](testing.md#current-limitations) for what the tests don't
+cover. Google Cloud Storage needs
+[HMAC keys](https://docs.cloud.google.com/storage/docs/authentication/hmackeys).
 
 To disable S3, clear `OCI_ACCELERATOR_S3_URL`.
 
@@ -1025,8 +1040,8 @@ Give the proxy's role read and write access to objects under the prefix, and
 permission to list the bucket. Uploads check for an existing object with
 `s3:GetObject` before writing with `s3:PutObject`. Without `s3:ListBucket`, S3
 answers `403` instead of `404` for missing objects, so every miss counts as
-`unavailable` in `oci_accelerator_s3_fetches_total` and every upload fails. See
-AWS's [GetObject
+`unavailable` in `oci_accelerator_s3_fetches_total` and every upload of a new
+object fails. See AWS's [GetObject
 permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
 Listing covers every key in the bucket, so use a bucket dedicated to the cache.
 
@@ -1048,6 +1063,10 @@ Listing covers every key in the bucket, so use a bucket dedicated to the cache.
 }
 ```
 
+If the bucket uses SSE-KMS, also grant `kms:GenerateDataKey` for uploads and
+`kms:Decrypt` for reads on the bucket's key. See AWS's
+[SSE-KMS permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html).
+
 ### Expire old objects
 
 The proxy never deletes objects and never starts multipart uploads, so there are
@@ -1055,6 +1074,11 @@ no incomplete uploads to clean up. Add an S3 lifecycle rule that expires objects
 under the prefix after a number of days that suits your storage budget. S3
 expires objects by age, not by last use, so a popular layer must be stored again
 after it expires.
+
+If the bucket has versioning turned on, expiring an object only hides it, and
+the old version keeps its storage. Add an expiry for noncurrent versions to the
+same rule. See AWS's
+[lifecycle configuration examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-configuration-examples.html).
 
 ## Configuration
 
@@ -1228,10 +1252,10 @@ responses affect an existing grant.
 | Pulls work but no request records show the registry | The registry is missing from `OCI_ACCELERATOR_REGISTRIES` (the port must match), listed in `no-proxy`, or Docker wasn't restarted. Fix the registry list or [Docker's proxy configuration](#point-docker-at-the-proxy) |
 | Revoked access, a moved tag, or a deleted image still appears briefly | A live [grant](#authorization-grants) or [mutable response](#mutable-response-cache) is still in use. Wait for expiry, or turn off reuse ([authorization of cached content](#authorization-of-cached-content), [stale mutable metadata](#stale-mutable-metadata)) |
 | The first pull from cache after a restart is slow | Each body is rehashed on first use. This is expected, and later hits skip the rehash |
-| Startup fails with `S3 startup failed` | No AWS region resolved, or the AWS configuration couldn't load, for example because `AWS_PROFILE` names a missing profile. Set `AWS_REGION` and check the AWS config files ([set up S3](#set-up-s3)) |
-| `oci_accelerator_s3_uploads_total{outcome="failed"}` keeps rising | The role lacks `s3:PutObject` or `s3:ListBucket`, the bucket name is wrong, or the bucket is slow or unreachable ([grant bucket access](#grant-bucket-access)) |
+| Startup fails with `S3 startup failed` | No AWS region resolved, or the AWS configuration couldn't load, for example because `AWS_PROFILE` names a missing profile or `AWS_CA_BUNDLE` names a missing or invalid file. Set `AWS_REGION` and check the AWS config files ([set up S3](#set-up-s3)) |
+| `oci_accelerator_s3_uploads_total{outcome="failed"}` keeps rising | The role lacks `s3:GetObject`, `s3:PutObject`, `s3:ListBucket`, or a KMS permission, `AWS_REGION` isn't the bucket's region, the bucket name is wrong, or the bucket is slow or unreachable. Set `AWS_REGION` to the bucket's region ([configure AWS access](#configure-aws-access), [grant bucket access](#grant-bucket-access)) |
 | `oci_accelerator_s3_uploads_total{outcome="dropped"}` keeps rising | Pulls cache content faster than four uploads can store it. Dropped entries aren't retried ([uploading to S3](how-it-works.md#uploading-to-s3)) |
-| `oci_accelerator_s3_fetches_total{outcome="unavailable"}` keeps rising | The bucket is unreachable, the bucket name is wrong, or the role lacks `s3:GetObject` or `s3:ListBucket` ([grant bucket access](#grant-bucket-access)) |
+| `oci_accelerator_s3_fetches_total{outcome="unavailable"}` keeps rising | The bucket is unreachable, `AWS_REGION` isn't the bucket's region, the bucket name is wrong, or the role lacks `s3:GetObject`, `s3:ListBucket`, or a KMS permission. Set `AWS_REGION` to the bucket's region ([configure AWS access](#configure-aws-access), [grant bucket access](#grant-bucket-access)) |
 | Full pulls of one digest repeatedly fail after an S3 hit | Check the [object](how-it-works.md#objects-are-named-by-digest) against its SHA-256 digest. A corrupt object of the expected size can pass the header check and fail during streaming. If you confirm corruption, delete that key. The proxy doesn't repair it automatically. The next successful origin fill can upload a replacement |
 | Peers don't form a fleet, or peer warnings appear in logs | Usually an unreachable advertised address, NAT, or a node ID collision. Check `OCI_ACCELERATOR_PEER_ADVERTISE` and [limits and state](#limits-and-state), including its log message table |
 | `.ca-init-*` directories in the CA parent | A crash or SIGKILL interrupted CA initialization. [Clean up staging directories](#clean-up-staging-directories) |

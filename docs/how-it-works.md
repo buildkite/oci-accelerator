@@ -602,8 +602,8 @@ fills and drops the oldest key. See
 
 ### Fetching from a peer
 
-For a digest-addressed blob or manifest GET that it can cache, the
-accelerator:
+For a digest-addressed blob or manifest GET whose response is cacheable, the
+accelerator does the following, even when the cache can't store the object:
 
 1. Gets [upstream approval](#approval-before-every-delivery). Every local miss
    needs its own upstream GET, even with a live grant.
@@ -649,7 +649,8 @@ can still avoid downloading content from origin. See
 ### Reading from S3
 
 S3 takes the same place in a request as a peer, and comes after it. For a
-digest-addressed blob or manifest GET that it can cache, the accelerator:
+digest-addressed blob or manifest GET whose response is cacheable, the
+accelerator does the following, even when the cache can't store the object:
 
 1. Gets [upstream approval](#approval-before-every-delivery), as for a peer.
 2. Uses a local entry, or waits for a fill already in progress.

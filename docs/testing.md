@@ -308,6 +308,9 @@ Never delete unrelated Docker state or host trust files.
 - Fault tests cover injected errors, process termination, abandoned-file
   recovery, and private tmpfs exhaustion, not power loss or faulty devices.
 - No multi-node Docker peer acceptance suite is provided.
+- No suite runs against real AWS S3 or S3-compatible stores. The
+  `internal/objectstore` tests use local test servers that imitate AWS S3's
+  responses.
 - Successful public registry pulls don't prove cache substitution or
   private-access enforcement. Deterministic local tests check those.
 - Load suites check bounded behavior and correctness, not deployment sizing,

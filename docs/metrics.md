@@ -108,7 +108,7 @@ the cache percentage from 100 combines origin, peer, and S3 delivery.
 | `fills_total{outcome}` | counter | Cache fills by requests, by `stored`, `failed`, `aborted`, or `bypass`. A range fill canceled after admission but before it detaches counts as `aborted`. A detached range fill counts when it finishes |
 | `waits_total{outcome}` | counter | Waits for another request's fill, by `complete`, `timeout`, or `canceled` |
 | `active_waits` | gauge | Requests waiting for another request's fill or mutable capture |
-| `fallbacks_total{outcome}` | counter | Requests that fetched upstream again after a wait failed |
+| `fallbacks_total{outcome}` | counter | Requests that fetched upstream again after a wait failed, by `retry` |
 | `store_fill_success_total` | counter | Fills committed to disk |
 | `store_fill_failure_total` | counter | Fills that failed |
 | `store_fill_abort_total` | counter | Fills abandoned before completion |
@@ -118,18 +118,22 @@ the cache percentage from 100 combines origin, peer, and S3 delivery.
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `peer_fetches_total{outcome}` | counter | Peer source selections, by `hit` or `unavailable`. `unavailable` covers no live hint, full outbound capacity, and failed requests. A lookup canceled by a client disconnect records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
+| `peer_fetches_total{outcome}` | counter | Peer source selections, by `hit` or `unavailable`. `unavailable` covers no live hint, full outbound capacity, and failed requests. A lookup that ends because the client went away, a range fetch reached its fill time limit, or the proxy is stopping records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
 | `peer_body_bytes_total` | counter | Response body bytes read from peers. For a detached range fill, it updates when the fill finishes |
 
 ## Object storage
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `s3_fetches_total{outcome}` | counter | S3 lookups when no peer served the object, by `hit`, `miss`, or `unavailable`. `miss` is a missing object. `unavailable` covers errors, including `403`, and the [header time limit](settings.md#timeout-behavior). A client that disconnects first records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
+| `s3_fetches_total{outcome}` | counter | S3 lookups when no peer served the object, by `hit`, `miss`, or `unavailable`. `miss` is a missing object. `unavailable` covers errors, including `403`, and the [header time limit](settings.md#timeout-behavior). A lookup that ends because the client went away, a range fetch reached its fill time limit, or the proxy is stopping records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
 | `s3_body_bytes_total` | counter | Response body bytes read from S3. For a detached range fill, it updates when the fill finishes |
 | `s3_uploads_total{outcome}` | counter | Upload decisions, by `uploaded`, `exists` (already in the bucket), `oversized` (over 5 GiB), `dropped` (queue full or proxy stopping), `evicted` (gone from disk before upload), `failed`, or `canceled` (stopped by shutdown) |
 | `s3_upload_bytes_total` | counter | Object bytes stored by completed PUTs, excluding retries |
 | `s3_upload_queue` | gauge | Uploads waiting for a worker |
+
+The `s3_uploads_total`, `s3_upload_bytes_total`, and `s3_upload_queue` series
+appear only when S3 is enabled. Then every `s3_uploads_total` outcome starts at
+zero.
 
 ## Runtime
 
