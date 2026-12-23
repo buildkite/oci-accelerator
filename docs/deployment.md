@@ -1020,9 +1020,12 @@ of AWS.
   instance role. Registry and peer connections ignore these variables.
 - For a store with a private CA, point `AWS_CA_BUNDLE` at a PEM file that
   includes it, or add the CA to the proxy's system trust store. The bundle
-  replaces the system trust store for every AWS request, including credential
-  requests, so it must hold every CA they need. Startup fails if the file can't
-  be read or holds no certificate. Verification can't be turned off.
+  replaces the system trust store for S3 requests and most credential
+  requests, so it must hold every CA they need. A container credentials
+  endpoint set by `AWS_CONTAINER_CREDENTIALS_FULL_URI` ignores the bundle, so
+  an HTTPS endpoint with a private CA needs that CA in the system trust store.
+  Startup fails if the file can't be read or holds no certificate.
+  Verification can't be turned off.
 - The proxy doesn't follow redirects from the store. A store that answers with
   a redirect counts as unavailable, so reads fall back to origin and uploads
   fail.
