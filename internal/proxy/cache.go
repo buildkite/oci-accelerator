@@ -135,10 +135,8 @@ func (t registryTransport) waitForFill(ctx context.Context, resp *http.Response,
 	resp.Body.Close()
 
 	// Track the in-flight wait so metrics reflect concurrent coalescers.
-	if t.metrics != nil {
-		t.metrics.activeWaits.Inc()
-		defer t.metrics.activeWaits.Dec()
-	}
+	t.metrics.activeWaits.Inc()
+	defer t.metrics.activeWaits.Dec()
 
 	// Bound the wait so a stalled fill can't block this request indefinitely.
 	timer := time.NewTimer(t.fillWaitTimeout)
