@@ -23,8 +23,10 @@ func TestUploaderStoresOnlyMissingObjects(t *testing.T) {
 		name, outcome string
 		exists        bool
 		wantPuts      int32
+		wantOpens     int32
 	}{
-		{name: "missing", outcome: "uploaded", wantPuts: 1},
+		{name: "missing", outcome: "uploaded", wantPuts: 1, wantOpens: 1},
+		// An object already in the bucket doesn't pin its cache entry.
 		{name: "exists", outcome: "exists", exists: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,7 +44,7 @@ func TestUploaderStoresOnlyMissingObjects(t *testing.T) {
 			stats := awaitUploads(t, uploader, 1)
 			uploader.Close()
 
-			if opened.Load() != 1 || closed.Load() != 1 {
+			if opened.Load() != tc.wantOpens || closed.Load() != tc.wantOpens {
 				t.Errorf("entries opened %d, closed %d", opened.Load(), closed.Load())
 			}
 
@@ -72,7 +74,7 @@ func TestUploaderSkipsWhatItCantUpload(t *testing.T) {
 		wantRequests  int32
 	}{
 		{name: "oversized", outcome: "oversized", open: openString("layer bytes"), size: maxUploadObjectSize + 1},
-		{name: "evicted at size limit", outcome: "evicted", size: maxUploadObjectSize, open: func(context.Context, cache.Metadata) (io.ReadSeekCloser, error) {
+		{name: "evicted at size limit", outcome: "evicted", size: maxUploadObjectSize, wantRequests: 1, open: func(context.Context, cache.Metadata) (io.ReadSeekCloser, error) {
 			return nil, cache.ErrMiss
 		}},
 		// A HEAD that S3 refuses or doesn't answer in time must not lead to a PUT.
