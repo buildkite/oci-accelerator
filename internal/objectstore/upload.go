@@ -31,9 +31,9 @@ type UploadStats struct {
 }
 
 // Uploader copies committed cache entries to the bucket in the background.
-// Each upload reopens the entry through open and skips the PUT if HEAD finds
-// the object. Concurrent uploads can both see a miss. Enqueue drops the upload
-// rather than waiting for space in a full queue.
+// Each upload sends a HEAD first and reopens the entry through open only
+// when the object is missing. Concurrent uploads can both see a miss.
+// Enqueue drops the upload rather than waiting for space in a full queue.
 type Uploader struct {
 	store *Store
 	open  func(context.Context, cache.Metadata) (io.ReadSeekCloser, error)
@@ -129,6 +129,16 @@ func (u *Uploader) work() {
 }
 
 func (u *Uploader) upload(meta cache.Metadata) {
+	exists, err := u.store.exists(u.ctx, meta.Digest)
+	switch {
+	case err != nil:
+		u.record(u.outcome("failed"), 0)
+		return
+	case exists:
+		u.record("exists", 0)
+		return
+	}
+
 	body, err := u.open(u.ctx, meta)
 	if err != nil {
 		u.record(u.outcome("evicted"), 0)
@@ -136,17 +146,11 @@ func (u *Uploader) upload(meta cache.Metadata) {
 	}
 	defer body.Close()
 
-	exists, err := u.store.exists(u.ctx, meta.Digest)
-	switch {
-	case err != nil:
+	if u.store.put(u.ctx, meta, body) != nil {
 		u.record(u.outcome("failed"), 0)
-	case exists:
-		u.record("exists", 0)
-	case u.store.put(u.ctx, meta, body) != nil:
-		u.record(u.outcome("failed"), 0)
-	default:
-		u.record("uploaded", uint64(meta.Size))
+		return
 	}
+	u.record("uploaded", uint64(meta.Size))
 }
 
 // outcome reports a failure as canceled once Close has stopped the uploads.

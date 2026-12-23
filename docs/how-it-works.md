@@ -693,14 +693,16 @@ When a fill from origin or a peer commits to disk, the accelerator queues an
 upload of that entry. Fills that came from S3, and deliveries that weren't
 cached, aren't uploaded. A background worker then:
 
-1. Reopens the committed entry. If it was evicted in the meantime, the upload
-   is skipped. Queuing doesn't protect an entry from eviction. Reopening it
-   marks it recently used and prevents eviction until the worker closes it.
-2. Asks S3 whether the object exists, within the
-   [header time limit](settings.md#timeout-behavior). Any answer other than
-   found or missing counts as a failure, and nothing is written.
-3. Stores the entry's verified bytes with a single PUT if the object is
-   missing. `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` bounds the PUT.
+1. Asks S3 whether the object exists, within the
+   [header time limit](settings.md#timeout-behavior). If it exists, the upload
+   is skipped. Any answer other than found or missing counts as a failure, and
+   nothing is written.
+2. Reopens the committed entry if the object is missing. If the entry was
+   evicted in the meantime, the upload is skipped. Queuing doesn't protect an
+   entry from eviction. Reopening it marks it recently used and prevents
+   eviction until the worker closes it.
+3. Stores the entry's verified bytes with a single PUT.
+   `OCI_ACCELERATOR_CACHE_FILL_TIMEOUT` bounds the PUT.
 
 Objects over 5 GiB aren't uploaded, because a single PUT can't store them. At
 most four uploads run at once, and up to 256 wait in a queue. A full queue
