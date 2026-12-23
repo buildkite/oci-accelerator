@@ -217,6 +217,9 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 
 // Keep cancellation and deadlines, but hide the reverse proxy's HTTP trace.
 // Otherwise it forwards informational responses from peers and S3 to clients.
+// Hiding Value also hides the standard library's cancel key, so each context
+// derived from this one starts a goroutine to watch for cancellation. That
+// costs a goroutine per derived context but doesn't leak, and is intentional.
 type remoteFetchContext struct{ context.Context }
 
 func (remoteFetchContext) Value(any) any { return nil }
