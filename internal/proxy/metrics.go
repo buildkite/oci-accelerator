@@ -88,6 +88,7 @@ type requestStats struct {
 	peerBytes           int64
 	s3                  string
 	s3Bytes             int64
+	source              bodySource
 	// immutable marks the original request as a full immutable-object GET,
 	// decided before hop-by-hop stripping so a bypassed Range or conditional
 	// request that becomes a plain GET upstream stays out of served-source metrics.
@@ -210,11 +211,12 @@ func (m *metrics) finish(s *requestStats, outcome string, status int, d time.Dur
 	// origin responses still count. Grant hits record "hit".
 	if s.immutable && status == http.StatusOK {
 		source := "origin"
-		if s.cache == "hit" || s.cache == "wait_hit" {
+		switch {
+		case s.cache == "hit" || s.cache == "wait_hit":
 			source = "cache"
-		} else if s.peer == "hit" {
+		case s.source == peerSource:
 			source = "peer"
-		} else if s.s3 == "hit" {
+		case s.source == objectStoreSource:
 			source = "s3"
 		}
 		m.servedBytes.WithLabelValues(source).Add(float64(downstream))

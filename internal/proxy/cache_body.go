@@ -7,25 +7,17 @@ import (
 	"github.com/buildkite/oci-accelerator/internal/cache"
 )
 
-// countedBody meters the bytes read from one body source.
+// countedBody meters each read under the body source its stats record at
+// that moment. Once remoteBody sets a source, the origin body it replaces
+// must only be closed, never read.
 type countedBody struct {
 	io.ReadCloser
-	stats  *requestStats
-	source bodySource
+	stats *requestStats
 }
-
-// bodySource identifies where a response body came from.
-type bodySource int
-
-const (
-	originSource bodySource = iota
-	peerSource
-	objectStoreSource
-)
 
 func (b *countedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	switch b.source {
+	switch b.stats.source {
 	case peerSource:
 		b.stats.peerBytes += int64(n)
 	case objectStoreSource:
@@ -35,6 +27,15 @@ func (b *countedBody) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// bodySource identifies where a response body came from. The zero value is
+// the origin.
+type bodySource int
+
+const (
+	peerSource bodySource = iota + 1
+	objectStoreSource
+)
 
 // The reverse proxy owns this body. Closing it aborts any unfinished fill.
 // Cache failures must never replace the upstream stream's bytes or errors.
