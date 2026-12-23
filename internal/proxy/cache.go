@@ -188,14 +188,14 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 			stats.source = peerSource
 			return &countedBody{ReadCloser: body, stats: stats}
 		}
-	}
 
-	if ctx.Err() != nil {
-		return nil
-	}
-
-	if t.fetchPeer != nil {
+		// A client that went away says nothing about the peer's health.
+		if ctx.Err() != nil {
+			return nil
+		}
 		stats.peer = "unavailable"
+	} else if ctx.Err() != nil {
+		return nil
 	}
 
 	if t.fetchObjectStore != nil {
