@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/buildkite/oci-accelerator/internal/cache"
+	"github.com/buildkite/oci-accelerator/internal/config"
+	"github.com/buildkite/oci-accelerator/internal/objectstore"
 )
 
 func TestMetricsFinishRecordsEveryField(t *testing.T) {
@@ -294,7 +301,7 @@ func TestMetricsCountsRedirectsWithoutStackingTrace(t *testing.T) {
 }
 
 func TestMetricsHandlerIsBoundedAndRedacted(t *testing.T) {
-	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
+	p := New(config.Config{}, nil, nil, nil)
 	p.metrics.upstream.Add(2)
 	p.metrics.requests.WithLabelValues("complete").Inc()
 	r := httptest.NewRequest("GET", "http://metrics.invalid/metrics?token=secret", nil)
@@ -441,7 +448,7 @@ func TestHeapAllocBytesGaugeReportsPositiveLiveHeap(t *testing.T) {
 	if got := heapAllocBytes(); got == 0 {
 		t.Fatal("heapAllocBytes() = 0, want live heap-object bytes > 0")
 	}
-	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
+	p := New(config.Config{}, nil, nil, nil)
 	w := httptest.NewRecorder()
 	p.MetricsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	body := w.Body.String()
@@ -463,7 +470,7 @@ func TestHeapAllocBytesGaugeReportsPositiveLiveHeap(t *testing.T) {
 }
 
 func TestMetricsHistogramStatusAndOutcomeCounts(t *testing.T) {
-	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
+	p := New(config.Config{}, nil, nil, nil)
 	p.metrics.activeRequests.Set(2)
 	p.metrics.finish(&requestStats{cache: "miss", fill: "stored"}, "complete", 404, 20*time.Millisecond, 12)
 	p.metrics.finish(&requestStats{cache: "bypass", fill: "none"}, "aborted", 0, 6*time.Second, 3)
@@ -491,7 +498,7 @@ func TestMetricsHistogramStatusAndOutcomeCounts(t *testing.T) {
 func TestMetricsHistogramBoundaryObservations(t *testing.T) {
 	boundaries := []time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 5 * time.Second}
 	labels := []string{"0.01", "0.05", "0.1", "0.25", "0.5", "1", "5"}
-	p := &Proxy{metrics: newMetrics(), conns: make(map[*trackedConn]struct{})}
+	p := New(config.Config{}, nil, nil, nil)
 	p.metrics.activeRequests.Set(float64(3 * len(boundaries)))
 	for _, boundary := range boundaries {
 		for _, duration := range []time.Duration{boundary - time.Nanosecond, boundary, boundary + time.Nanosecond} {
@@ -524,4 +531,46 @@ func TestStatusClassIsBounded(t *testing.T) {
 			t.Errorf("statusClass(%d) = %q, want %q", status, got, want)
 		}
 	}
+}
+
+func TestProxyCollectorDescribesEverySeries(t *testing.T) {
+	p := New(config.Config{}, nil, nil, nil)
+	p.SetObjectStoreUploader(func(cache.Metadata) {}, func() objectstore.UploadStats { return objectstore.UploadStats{} })
+
+	// A pedantic registry rejects collected series that Describe didn't send.
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(proxyCollector{p})
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(families) != len(proxyDescs) {
+		t.Fatalf("gathered %d families, want %d", len(families), len(proxyDescs))
+	}
+}
+
+func TestMetricsHandlerServesSeriesWhenACollectorFails(t *testing.T) {
+	p := New(config.Config{}, nil, nil, nil)
+	p.metrics.registry.MustRegister(failingCollector{})
+
+	w := httptest.NewRecorder()
+	p.MetricsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", w.Code)
+	}
+	for _, want := range []string{"\noci_accelerator_goroutines ", "\noci_accelerator_upstream_get_attempts_total 0\n"} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, w.Body.String())
+		}
+	}
+}
+
+var failingDesc = prometheus.NewDesc("failing", "Always fails.", nil, nil)
+
+type failingCollector struct{}
+
+func (failingCollector) Describe(out chan<- *prometheus.Desc) { out <- failingDesc }
+
+func (failingCollector) Collect(out chan<- prometheus.Metric) {
+	out <- prometheus.NewInvalidMetric(failingDesc, errors.New("collect failed"))
 }

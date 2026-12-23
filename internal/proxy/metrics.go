@@ -97,62 +97,92 @@ type requestStats struct {
 type statsKey struct{}
 
 // MetricsHandler returns the Prometheus handler. The command serves it on a
-// separate metrics listener, never on the proxy listener.
+// separate metrics listener, never on the proxy listener. A gather error drops
+// only the affected series, so the rest of the scrape is still served.
 func (p *Proxy) MetricsHandler() http.Handler {
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(p.metrics.registry, proxyCollector{p})
-	return promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
+	return promhttp.HandlerFor(p.metrics.registry, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
 }
 
 // proxyCollector reports values owned by the store, uploader, and runtime,
 // reading each owner once per scrape so its samples are consistent.
 type proxyCollector struct{ p *Proxy }
 
-// Describe sends nothing because the S3 series depend on configuration.
-func (proxyCollector) Describe(chan<- *prometheus.Desc) {}
+// Describe sends every series the collector can report, including the S3
+// upload series that Collect sends only when an uploader is installed.
+func (proxyCollector) Describe(out chan<- *prometheus.Desc) {
+	for _, desc := range proxyDescs {
+		out <- desc
+	}
+}
 
 func (c proxyCollector) Collect(out chan<- prometheus.Metric) {
 	const counter, gauge = prometheus.CounterValue, prometheus.GaugeValue
-	describe := func(name, help string, labels ...string) *prometheus.Desc {
-		return prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, "", name), help, labels, nil)
-	}
-	emit := func(kind prometheus.ValueType, name, help string, value float64) {
-		out <- prometheus.MustNewConstMetric(describe(name, help), kind, value)
+	emit := func(desc *prometheus.Desc, kind prometheus.ValueType, value float64, labels ...string) {
+		out <- prometheus.MustNewConstMetric(desc, kind, value, labels...)
 	}
 
 	// Emit cache occupancy, fill, eviction, and admission statistics.
 	cs := cacheStats(c.p)
-	emit(gauge, "cache_entries", "Entries in the cache.", float64(cs.Entries))
-	emit(gauge, "cache_fills", "Fills in progress, including reservations still staging.", float64(cs.Fills+cs.Pending))
-	emit(gauge, "cache_bytes", "Bytes stored in the cache, excluding filesystem overhead.", float64(cs.Bytes))
-	emit(gauge, "cache_reserved_bytes", "Bytes reserved for fills in progress.", float64(cs.Reserved))
-	emit(gauge, "cache_readers", "Open readers of cached entries.", float64(cs.Readers))
-	emit(counter, "cache_evictions_total", "Entries evicted to stay within limits.", float64(cs.Evictions))
-	emit(counter, "store_fill_success_total", "Fills committed to disk.", float64(cs.FillSuccess))
-	emit(counter, "store_fill_failure_total", "Fills that failed.", float64(cs.FillFailure))
-	emit(counter, "store_fill_abort_total", "Fills abandoned before completion.", float64(cs.FillAbort))
-	emit(counter, "store_fill_expiry_total", "Fills that exceeded their time limit.", float64(cs.FillExpiry))
+	emit(cacheEntriesDesc, gauge, float64(cs.Entries))
+	emit(cacheFillsDesc, gauge, float64(cs.Fills+cs.Pending))
+	emit(cacheBytesDesc, gauge, float64(cs.Bytes))
+	emit(cacheReservedBytesDesc, gauge, float64(cs.Reserved))
+	emit(cacheReadersDesc, gauge, float64(cs.Readers))
+	emit(cacheEvictionsDesc, counter, float64(cs.Evictions))
+	emit(storeFillSuccessDesc, counter, float64(cs.FillSuccess))
+	emit(storeFillFailureDesc, counter, float64(cs.FillFailure))
+	emit(storeFillAbortDesc, counter, float64(cs.FillAbort))
+	emit(storeFillExpiryDesc, counter, float64(cs.FillExpiry))
 
-	admissions := describe("cache_admissions_total", "Cache admission decisions.", "reason")
 	for reason := cache.AdmissionReason(0); reason < cache.AdmissionReasonCount; reason++ {
-		out <- prometheus.MustNewConstMetric(admissions, counter, float64(cs.Admissions[reason]), reason.String())
+		emit(cacheAdmissionsDesc, counter, float64(cs.Admissions[reason]), reason.String())
 	}
 
 	// Emit S3 upload counters when an uploader is installed.
 	if c.p.uploadStats != nil {
 		uploads := c.p.uploadStats()
-		decisions := describe("s3_uploads_total", "Upload decisions.", "outcome")
 		for _, outcome := range objectstore.UploadOutcomes {
-			out <- prometheus.MustNewConstMetric(decisions, counter, float64(uploads.Outcomes[outcome]), outcome)
+			emit(s3UploadsDesc, counter, float64(uploads.Outcomes[outcome]), outcome)
 		}
-		emit(counter, "s3_upload_bytes_total", "Object bytes stored by completed PUTs, excluding retries.", float64(uploads.Bytes))
-		emit(gauge, "s3_upload_queue", "Uploads waiting for a worker.", float64(uploads.Queued))
+		emit(s3UploadBytesDesc, counter, float64(uploads.Bytes))
+		emit(s3UploadQueueDesc, gauge, float64(uploads.Queued))
 	}
 
 	// Emit connection and process-level runtime gauges.
-	emit(gauge, "active_connections", "Open client connections.", float64(c.p.connectionCount()))
-	emit(gauge, "heap_alloc_bytes", "Go heap allocation, not RSS.", float64(heapAllocBytes()))
-	emit(gauge, "goroutines", "Running goroutines.", float64(runtime.NumGoroutine()))
+	emit(activeConnectionsDesc, gauge, float64(c.p.connectionCount()))
+	emit(heapAllocBytesDesc, gauge, float64(heapAllocBytes()))
+	emit(goroutinesDesc, gauge, float64(runtime.NumGoroutine()))
+}
+
+var (
+	cacheEntriesDesc       = proxyDesc("cache_entries", "Entries in the cache.")
+	cacheFillsDesc         = proxyDesc("cache_fills", "Fills in progress, including reservations still staging.")
+	cacheBytesDesc         = proxyDesc("cache_bytes", "Bytes stored in the cache, excluding filesystem overhead.")
+	cacheReservedBytesDesc = proxyDesc("cache_reserved_bytes", "Bytes reserved for fills in progress.")
+	cacheReadersDesc       = proxyDesc("cache_readers", "Open readers of cached entries.")
+	cacheEvictionsDesc     = proxyDesc("cache_evictions_total", "Entries evicted to stay within limits.")
+	storeFillSuccessDesc   = proxyDesc("store_fill_success_total", "Fills committed to disk.")
+	storeFillFailureDesc   = proxyDesc("store_fill_failure_total", "Fills that failed.")
+	storeFillAbortDesc     = proxyDesc("store_fill_abort_total", "Fills abandoned before completion.")
+	storeFillExpiryDesc    = proxyDesc("store_fill_expiry_total", "Fills that exceeded their time limit.")
+	cacheAdmissionsDesc    = proxyDesc("cache_admissions_total", "Cache admission decisions.", "reason")
+	s3UploadsDesc          = proxyDesc("s3_uploads_total", "Upload decisions.", "outcome")
+	s3UploadBytesDesc      = proxyDesc("s3_upload_bytes_total", "Object bytes stored by completed PUTs, excluding retries.")
+	s3UploadQueueDesc      = proxyDesc("s3_upload_queue", "Uploads waiting for a worker.")
+	activeConnectionsDesc  = proxyDesc("active_connections", "Open client connections.")
+	heapAllocBytesDesc     = proxyDesc("heap_alloc_bytes", "Go heap allocation, not RSS.")
+	goroutinesDesc         = proxyDesc("goroutines", "Running goroutines.")
+
+	proxyDescs = []*prometheus.Desc{
+		cacheEntriesDesc, cacheFillsDesc, cacheBytesDesc, cacheReservedBytesDesc, cacheReadersDesc, cacheEvictionsDesc,
+		storeFillSuccessDesc, storeFillFailureDesc, storeFillAbortDesc, storeFillExpiryDesc, cacheAdmissionsDesc,
+		s3UploadsDesc, s3UploadBytesDesc, s3UploadQueueDesc,
+		activeConnectionsDesc, heapAllocBytesDesc, goroutinesDesc,
+	}
+)
+
+func proxyDesc(name, help string, labels ...string) *prometheus.Desc {
+	return prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, "", name), help, labels, nil)
 }
 
 func cacheStats(p *Proxy) cache.Stats {

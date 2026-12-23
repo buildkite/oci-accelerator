@@ -104,6 +104,10 @@ func New(cfg config.Config, signer *ca.Authority, logger *slog.Logger, store *ca
 	// to stop at shutdown rather than hang draining.
 	p.rangeContext, p.cancelRanges = context.WithCancel(context.Background())
 
+	// The collector reads optional sources such as the uploader at scrape
+	// time, so they can be installed after registration.
+	p.metrics.registry.MustRegister(proxyCollector{p})
+
 	transport.DialContext = p.dialUpstream
 
 	for _, registry := range cfg.Registries {
@@ -147,8 +151,8 @@ func (p *Proxy) SetObjectStoreFetcher(fetch func(context.Context, cache.Metadata
 }
 
 // SetObjectStoreUploader installs the S3 uploader. Configure it before serving
-// requests. upload must not block. It receives every committed fill whose body
-// didn't come from S3, and stats supplies the upload metrics.
+// requests or metrics. upload must not block. It receives every committed fill
+// whose body didn't come from S3, and stats supplies the upload metrics.
 func (p *Proxy) SetObjectStoreUploader(upload func(cache.Metadata), stats func() objectstore.UploadStats) {
 	p.uploadObjectStore = upload
 	p.uploadStats = stats
