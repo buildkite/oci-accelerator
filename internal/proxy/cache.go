@@ -36,6 +36,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 				stats.reject = reason
 			}
 		}
+
 		return resp, false, nil
 	}
 
@@ -97,6 +98,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		// Detach the fetch from client cancellation, but abort the fill if the client or fetch already went away.
 		if !fetch.stopClient() || fetch.client.Err() != nil || fetch.ctx.Err() != nil {
 			fill.Abort()
+			stats.fill = "aborted"
 			resp.Body.Close()
 			return nil, false, context.Canceled
 		}
@@ -184,11 +186,14 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 			stats.peer = "hit"
 			return &countedBody{ReadCloser: body, stats: stats, source: peerSource}
 		}
-		stats.peer = "unavailable"
 	}
 
 	if ctx.Err() != nil {
 		return nil
+	}
+
+	if t.fetchPeer != nil {
+		stats.peer = "unavailable"
 	}
 
 	if t.fetchObjectStore != nil {
@@ -205,6 +210,7 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 			stats.s3 = "unavailable"
 		}
 	}
+
 	return nil
 }
 

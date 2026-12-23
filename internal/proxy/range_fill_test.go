@@ -2,12 +2,15 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/buildkite/oci-accelerator/internal/cache"
 )
 
 func TestColdRangeReturnsBeforeTailAndCompletesFill(t *testing.T) {
@@ -86,6 +89,51 @@ func TestColdMultiRangeFallsBackToFullResponse(t *testing.T) {
 			shutdown(t, p)
 			assertRangeSourceBytes(t, p, source, peerRequests, uint64(len(body)))
 		})
+	}
+}
+
+func TestRangeDisconnectDuringPeerLookup(t *testing.T) {
+	const body = "cold range"
+	var gets atomic.Int32
+	origin := rangeOrigin(t, "peer", body, &gets, nil)
+	defer origin.Close()
+	p, client := cacheFixture(t, origin, 1<<20, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p.SetPeerFetcher(func(fetch context.Context, _ cache.Metadata) (io.ReadCloser, error) {
+		// The fill is admitted but can't detach until peer headers arrive.
+		cancel()
+		select {
+		case <-fetch.Done():
+			return nil, fetch.Err()
+		case <-time.After(waitTestTimeout):
+			t.Error("peer lookup did not observe cancellation")
+			return nil, context.DeadlineExceeded
+		}
+	})
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, origin.URL+blobURL(body), nil)
+	req.Header.Set("Range", "bytes=0-2")
+	resp, err := client.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("range request error = %v, want cancellation", err)
+	}
+	awaitNoActiveRequests(t, p)
+
+	if stats := p.cache.Stats(); gets.Load() != 1 || stats.Fills != 0 || stats.Entries != 0 {
+		t.Fatalf("GETs=%d cache=%+v", gets.Load(), stats)
+	}
+
+	m := p.metrics.snapshot()
+	if len(m.peers) != 0 {
+		t.Errorf("peer outcomes = %v, want none", m.peers)
+	}
+	if m.fills["aborted"] != 1 {
+		t.Errorf("fill outcomes = %v, want one aborted fill", m.fills)
 	}
 }
 
