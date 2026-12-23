@@ -105,7 +105,7 @@ the cache percentage from 100 combines origin, peer, and S3 delivery.
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `fills_total{outcome}` | counter | Cache fills by requests, by `stored`, `failed`, `aborted`, or `bypass`. For a detached range fill, it updates when the fill finishes |
+| `fills_total{outcome}` | counter | Cache fills by requests, by `stored`, `failed`, `aborted`, or `bypass`. A range fill canceled after admission but before it detaches counts as `aborted`. A detached range fill counts when it finishes |
 | `waits_total{outcome}` | counter | Waits for another request's fill, by `complete`, `timeout`, or `canceled` |
 | `active_waits` | gauge | Requests waiting for another request's fill or mutable capture |
 | `fallbacks_total{outcome}` | counter | Requests that fetched upstream again after a wait failed |
@@ -118,7 +118,7 @@ the cache percentage from 100 combines origin, peer, and S3 delivery.
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `peer_fetches_total{outcome}` | counter | Peer source selections, by `hit` or `unavailable`. `unavailable` covers no live hint, full outbound capacity, and failed requests. `hit` means headers were accepted, not that the stream completed or verified |
+| `peer_fetches_total{outcome}` | counter | Peer source selections, by `hit` or `unavailable`. `unavailable` covers no live hint, full outbound capacity, and failed requests. A lookup canceled by a client disconnect records no outcome. `hit` means headers were accepted, not that the stream completed or verified |
 | `peer_body_bytes_total` | counter | Response body bytes read from peers. For a detached range fill, it updates when the fill finishes |
 
 ## Object storage
