@@ -13,7 +13,7 @@ import (
 // 1. a response whose Body the caller must close (bypass, cache hit, or fill)
 // 2. retry=true after the upstream body has been closed, so the caller must not touch it
 // 3. an error if cancelled while waiting.
-func (t registryTransport) resolveResponse(req *http.Request, resp *http.Response, permitted, mayWait bool, stats *requestStats) (response *http.Response, retry bool, err error) {
+func (t registryTransport) resolveResponse(req *http.Request, resp *http.Response, permitted, mayWait bool, stats *requestStats) (*http.Response, bool, error) {
 	// Meter every upstream byte read, whatever the outcome below.
 	stream := &countedBody{ReadCloser: resp.Body, stats: stats}
 	resp.Body = stream
@@ -90,7 +90,7 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 
 	// Share each committed fill through the bucket, unless it came from there.
 	var committed func()
-	if t.uploadObjectStore != nil && stream.source != objectStoreSource {
+	if t.uploadObjectStore != nil && stats.source != objectStoreSource {
 		committed = func() { t.uploadObjectStore(meta) }
 	}
 
@@ -107,8 +107,9 @@ func (t registryTransport) resolveResponse(req *http.Request, resp *http.Respons
 		fetch.detached = true
 
 		// Only the pump owns these mutable counters. Request metrics must not
-		// race or double count a fill that outlives the response handler.
-		background := &requestStats{fill: "none"}
+		// race or double count a fill that outlives the response handler. The
+		// copied source keeps remote bytes off the upstream counter.
+		background := &requestStats{fill: "none", source: stats.source}
 		stream.stats = background
 		body := &fillingBody{ReadCloser: stream, fill: fill, ctx: req.Context(), stats: background, committed: committed}
 		stats.fill = "background"
@@ -134,10 +135,8 @@ func (t registryTransport) waitForFill(ctx context.Context, resp *http.Response,
 	resp.Body.Close()
 
 	// Track the in-flight wait so metrics reflect concurrent coalescers.
-	if t.metrics != nil {
-		t.metrics.activeWaits.Inc()
-		defer t.metrics.activeWaits.Dec()
-	}
+	t.metrics.activeWaits.Inc()
+	defer t.metrics.activeWaits.Dec()
 
 	// Bound the wait so a stalled fill can't block this request indefinitely.
 	timer := time.NewTimer(t.fillWaitTimeout)
@@ -184,16 +183,17 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 	if t.fetchPeer != nil {
 		if body, err := t.fetchPeer(ctx, meta); err == nil {
 			stats.peer = "hit"
-			return &countedBody{ReadCloser: body, stats: stats, source: peerSource}
+			stats.source = peerSource
+			return &countedBody{ReadCloser: body, stats: stats}
 		}
-	}
 
-	if ctx.Err() != nil {
-		return nil
-	}
-
-	if t.fetchPeer != nil {
+		// A client that went away says nothing about the peer's health.
+		if ctx.Err() != nil {
+			return nil
+		}
 		stats.peer = "unavailable"
+	} else if ctx.Err() != nil {
+		return nil
 	}
 
 	if t.fetchObjectStore != nil {
@@ -201,7 +201,8 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 		switch {
 		case err == nil:
 			stats.s3 = "hit"
-			return &countedBody{ReadCloser: body, stats: stats, source: objectStoreSource}
+			stats.source = objectStoreSource
+			return &countedBody{ReadCloser: body, stats: stats}
 		case ctx.Err() != nil:
 			// A client that went away says nothing about the bucket's health.
 		case errors.Is(err, cache.ErrMiss):
@@ -216,6 +217,9 @@ func (t registryTransport) remoteBody(ctx context.Context, meta cache.Metadata, 
 
 // Keep cancellation and deadlines, but hide the reverse proxy's HTTP trace.
 // Otherwise it forwards informational responses from peers and S3 to clients.
+// Hiding Value also hides the standard library's cancel key, so each context
+// derived from this one starts a goroutine to watch for cancellation. That
+// costs a goroutine per derived context but doesn't leak, and is intentional.
 type remoteFetchContext struct{ context.Context }
 
 func (remoteFetchContext) Value(any) any { return nil }

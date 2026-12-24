@@ -537,7 +537,7 @@ func TestCacheFillWaitRetriesWhenCompletedEntryIsEvictedBeforeGet(t *testing.T) 
 			}
 		})
 	}}
-	transport := registryTransport{cache: s, fillWaitTimeout: time.Second}
+	transport := registryTransport{cache: s, metrics: newMetrics(), fillWaitTimeout: time.Second}
 	stats := &requestStats{}
 	got, retry, err := transport.resolveResponse(req, response(upstream), true, true, stats)
 	if got != nil || !retry || err != nil {
